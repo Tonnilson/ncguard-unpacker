@@ -11,8 +11,9 @@ ncguard-unpacker <packed.exe> [outdir]
 ```
 
 - `outdir` defaults to the folder containing `ncguard-unpacker.exe`.
-- The output is named after the input and its file version, e.g. `BNSR_0.5.10646.4.exe`
-  (`BNSR_unpacked.exe` if the image has no version resource).
+- The output is named after the input and its ProductVersion string, e.g.
+  `AION2_2.0.14.0.2026120201.exe` or `BNSR_0.5.10702.1.exe` (commas become dots). The fixed
+  version block is used if there is no string, and `_unpacked` if there is no version resource.
 - Progress and a sanity check of the rebuilt headers are printed to the console.
 
 ## Building

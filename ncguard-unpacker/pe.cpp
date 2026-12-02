@@ -1,6 +1,7 @@
 #include "pe.h"
 
 #include <array>
+#include <cstring>
 #include <iostream>
 #include <numeric>
 
@@ -337,8 +338,82 @@ namespace ncg::pe {
             return pe;
         }
 
-        // FileVersion "a.b.c.d" from the RT_VERSION resource's VS_FIXEDFILEINFO.
-        std::optional<std::string> file_version(const Image& img, const Directories& dirs)
+        // One VS_VERSIONINFO-style block: { u16 len, u16 value_len, u16 type, wchar key[], value, children }.
+        struct VerBlock {
+            std::size_t end, value, children;
+            U16 value_len, type;
+            std::string key;
+        };
+
+        VerBlock ver_block(const View& v, std::size_t off)
+        {
+            VerBlock b{ off + v.w(off), 0, 0, v.w(off + 2), v.w(off + 4), {} };
+            std::size_t p = off + 6;
+
+            for (U16 c; (c = v.w(p)) != 0; p += 2)
+                b.key.push_back(c < 0x80 ? char(c) : '?');
+
+            b.value = std::size_t(align_up(p + 2, 4));
+            b.children = std::size_t(align_up(b.value + (b.type == 1 ? b.value_len * 2u : b.value_len), 4));
+
+            if (v.w(off) < 6 || b.end > v.size())
+                throw FormatError("malformed version block");
+
+            return b;
+        }
+
+        template <class F>
+        void ver_children(const View& v, const VerBlock& parent, F&& f)
+        {
+            for (std::size_t off = parent.children; off + 6 <= parent.end;) {
+                const VerBlock b = ver_block(v, off);
+                f(b);
+                off = std::size_t(align_up(b.end, 4));
+            }
+        }
+
+        // StringFileInfo ProductVersion, made filename-safe ("0, 5, 1" -> "0.5.1").
+        std::optional<std::string> string_product_version(const View& info)
+        {
+            std::optional<std::string> found;
+            const VerBlock root = ver_block(info, 0);
+
+            ver_children(info, root, [&](const VerBlock& sfi) {
+                if (sfi.key != "StringFileInfo")
+                    return;
+
+                ver_children(info, sfi, [&](const VerBlock& table) {
+                    ver_children(info, table, [&](const VerBlock& s) {
+                        if (found || s.key != "ProductVersion" || s.type != 1)
+                            return;
+
+                        std::string out;
+                        for (std::size_t k = 0; k < s.value_len; ++k) {
+                            const U16 c = info.w(s.value + k * 2);
+
+                            if (!c)
+                                break;
+
+                            if (c == ' ')
+                                continue;
+
+                            out.push_back(c == ',' ? '.' : c < 0x20 || c >= 0x7f || std::strchr("<>:\"/\\|?*", int(c)) ? '_' : char(c));
+                        }
+
+                        while (!out.empty() && out.back() == '.')
+                            out.pop_back();
+
+                        if (!out.empty())
+                            found = std::move(out);
+                    });
+                });
+            });
+
+            return found;
+        }
+
+        // ProductVersion from the RT_VERSION resource: the StringFileInfo string, else VS_FIXEDFILEINFO.
+        std::optional<std::string> product_version(const Image& img, const Directories& dirs)
         {
             constexpr U32 kRtVersion = 16, kSubdir = 0x80000000u, kFixedInfoSignature = 0xfeef04bd;
             try {
@@ -362,11 +437,17 @@ namespace ncg::pe {
                     node = *target & ~kSubdir;
                 }
                 const View info = img.at(rsrc.d(node), rsrc.d(node + 4));
+
+                try {
+                    if (auto s = string_product_version(info))
+                        return s;
+                } catch (const FormatError&) {}
+
                 for (std::size_t off = 0; off + 52 <= info.size(); off += 4) {
                     if (info.d(off) != kFixedInfoSignature)
                         continue;
 
-                    const U32 ms = info.d(off + 8), ls = info.d(off + 12);
+                    const U32 ms = info.d(off + 16), ls = info.d(off + 20);
                     return std::to_string(ms >> 16) + "." + std::to_string(ms & 0xffff) + "." +
                            std::to_string(ls >> 16) + "." + std::to_string(ls & 0xffff);
                 }
@@ -556,7 +637,7 @@ namespace ncg::pe {
 
         const Image img(mod.sections);
         const auto names = section_names(img, mod.sections, c.dirs);
-        Rebuilt out{ build(mod.sections, names, packed, c, debug_timestamp(img, c.dirs)), file_version(img, c.dirs) };
+        Rebuilt out{ build(mod.sections, names, packed, c, debug_timestamp(img, c.dirs)), product_version(img, c.dirs) };
         verify(img, c);
         return out;
     }
