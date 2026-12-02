@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -24,6 +24,8 @@
     <ProjectGuid>{0abd8d76-0cc5-4f3e-b268-e797c519f15c}</ProjectGuid>
     <RootNamespace>ncguardunpacker</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <VcpkgTriplet Condition="'$(Platform)'=='x64'">x64-windows-static-md</VcpkgTriplet>
+    <VcpkgTriplet Condition="'$(Platform)'=='Win32'">x86-windows-static-md</VcpkgTriplet>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
@@ -128,9 +130,20 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="ncguard-unpacker.cpp" />
+    <ClCompile Include="common.cpp" />
+    <ClCompile Include="container.cpp" />
+    <ClCompile Include="legacy.cpp" />
+    <ClCompile Include="chacha.cpp" />
+    <ClCompile Include="bbt.cpp" />
+    <ClCompile Include="pe.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <CopyFileToFolders Include="keys.txt" />
+    <ClInclude Include="common.h" />
+    <ClInclude Include="container.h" />
+    <ClInclude Include="legacy.h" />
+    <ClInclude Include="chacha.h" />
+    <ClInclude Include="bbt.h" />
+    <ClInclude Include="pe.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

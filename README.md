@@ -15,34 +15,48 @@ ncguard-unpacker <packed.exe> [outdir]
   (`BNSR_unpacked.exe` if the image has no version resource).
 - Progress and a sanity check of the rebuilt headers are printed to the console.
 
-## Keys
+## Building
 
-The payloads are XORed with two 48-byte keys (`KEY0` for the first record, `KEYN` for the rest).
-The unpacker recovers them from the packer stub in the input itself. If that fails, for example
-after a packer update, it falls back to `keys.txt` next to the executable:
+Unicorn is linked statically through vcpkg (`x64-windows-static-md`), so the exe has no
+`unicorn.dll` dependency. Unicorn's static build creates a symlink, which fails on Windows without
+Developer Mode; `vcpkg-ports/unicorn` is an overlay port that copies the file instead:
 
 ```
-KEY0 = 1fa94f38...
-KEYN = 22caa631...
+vcpkg install unicorn:x64-windows-static-md --overlay-ports=vcpkg-ports
 ```
 
-`keys.txt` is copied to the output folder on build.
+Then build `ncguard-unpacker.sln` (Release | x64).
 
 ## How it works
 
 1. Locate the obfuscated records table that describes each packed payload.
-2. Extract `KEY0`/`KEYN` from the stub's stack-built key bytes, validated against the records.
-3. Strip each payload's XOR layers and decompress its regions (ncguard's LZSS variant).
-4. Reassemble module images from their sections; the largest module is the game itself.
-5. Classify the module's directory stream back into PE data directories and recover the entry
-   point from the CRT's security-cookie initializer.
-6. Write a flat PE (RVA == file offset) with a synthesized header and recovered section names.
+2. Detect the payload codec. For legacy carriers, extract `KEY0`/`KEYN` from the stub's
+   stack-built key bytes, validated against the records.
+3. Strip each payload's outer layer (XOR or ChaCha) and decompress its regions (LZSS or raw DEFLATE).
+4. Reassemble module images from their sections; the largest module is the game itself. For
+   ChaCha carriers, restore the function entries from the `code-block` record.
+5. Read entry point, image base, characteristics and data directories from the module's compact
+   header.
+6. Write a normal file-aligned PE on top of the packed file's DOS stub, Rich header and NT headers,
+   with section names from the linker's POGO debug record and a recomputed checksum. The output
+   matches the reference Python unpacker byte for byte on the samples below.
+
+## Source layout
+
+| File | Contents |
+|---|---|
+| `common.*` | byte helpers, bounds-checked `View`, file I/O, `parallel_for` |
+| `container.*` | records table and frame splitting (shared by both codecs) |
+| `legacy.*` | `ncg::legacy`: XOR key recovery, LZSS |
+| `chacha.*` | `ncg::chacha`: ChaCha layers, raw inflate, detection, code-block |
+| `bbt.*` | `ncg::bbt`: per-file code-block key derivation from the carrier's `bbt` module |
+| `pe.*` | `ncg::pe`: module extraction, code-block patching, PE rebuild |
+| `ncguard-unpacker.cpp` | codec detection and driver |
 
 ## Tested against
-- BNSR.exe LIVE Client [0.5.10646.4]
-- BNSR.exe NEO Client [0.8.10250.31]
-
-Should work for others as well, but I haven't tested it.
+- BNSR.exe LIVE Client [0.5.10646.4] (Legacy)
+- BNSR.exe NEO Client [0.8.10250.31] (Legacy)
+- AION2.exe / Aion2_tw.exe [5.3.2.0] (ChaCha/raw-DEFLATE, layered)
 
 ## Disclaimer
 
