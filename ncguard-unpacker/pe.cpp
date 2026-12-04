@@ -169,6 +169,44 @@ namespace ncg::pe {
             return any ? name : std::nullopt;
         }
 
+        U32 derive_section_alignment(const Sections& secs)
+        {
+            U32 g = 0;
+            for (const auto& s : secs)
+                g = std::gcd(g, s.rva);
+
+            return g ? std::clamp<U32>(g & (~g + 1), 0x200, 0x10000) : 0x1000;
+        }
+
+        bool flags_are(U32 chars, bool code, bool initialized, bool readable, bool writable, bool executable)
+        {
+            constexpr U32 kScnRead = 0x40000000, kScnWrite = 0x80000000;
+            return bool(chars & kScnCode) == code && bool(chars & kScnInitData) == initialized && !(chars & kScnUninitData) &&
+                   bool(chars & kScnRead) == readable && bool(chars & kScnWrite) == writable && bool(chars & kScnExecute) == executable;
+        }
+
+        // The code section NCG inserts in front of a module's resources: it holds the exception directory, the
+        // resource section follows at its aligned end, and POGO still names its RVA `.rsrc` (it describes the
+        // module before the insertion). Modules without such a section, the game executables, are not affected.
+        std::optional<std::size_t> inserted_section(const Sections& secs, const Directories& dirs, const std::vector<PogoEntry>& pogo)
+        {
+            const auto resource = owner_of(secs, dirs[dir::Resource]), exception = owner_of(secs, dirs[dir::Exception]);
+            if (pogo.empty() || !resource || !exception || *resource == 0 || *exception + 1 != *resource)
+                return {};
+
+            const Section& s = secs[*exception];
+            const Section& r = secs[*resource];
+            if (!flags_are(s.chars, true, false, true, false, true) || !flags_are(r.chars, false, true, true, false, false) ||
+                r.rva != U64(s.rva) + align_up(extent(s), derive_section_alignment(secs)))
+                return {};
+
+            const bool named = std::any_of(pogo.begin(), pogo.end(), [&](const PogoEntry& e) {
+                return e.rva == s.rva && pogo_section_name(e.name) == ".rsrc";
+            });
+
+            return named ? exception : std::nullopt;
+        }
+
         std::vector<std::string> section_names(const Image& img, const Sections& secs, const Directories& dirs)
         {
             std::vector<std::string> names;
@@ -180,14 +218,20 @@ namespace ncg::pe {
                 return a.rva < b.rva;
             });
 
-            const auto resource = owner_of(secs, dirs[dir::Resource]);
+            const auto resource = owner_of(secs, dirs[dir::Resource]), reloc = owner_of(secs, dirs[dir::BaseReloc]);
+
+            if (const auto inserted = inserted_section(secs, dirs, pogo)) {
+                names[*inserted] = ".ncg";
+                names[*resource] = ".rsrc";     // set: inserted_section() found it
+            }
+
             std::size_t named = 0;
 
             if (sorted) {
                 for (std::size_t k = 0; k < secs.size(); ++k) {
                     const auto n = pogo_name_for(secs[k], pogo);
 
-                    if (!n || n->empty() || (*n == ".rsrc" && resource != k))
+                    if (!n || n->empty() || names[k] == ".ncg" || names[k] == ".rsrc" || (*n == ".rsrc" && resource != k))
                         continue;
 
                     names[k] = n->substr(0, 8);
@@ -195,7 +239,7 @@ namespace ncg::pe {
                 }
             }
 
-            if (const auto reloc = owner_of(secs, dirs[dir::BaseReloc]))
+            if (reloc && names[*reloc] != ".ncg" && names[*reloc] != ".rsrc")
                 names[*reloc] = ".reloc";
 
             std::cout << "  section names: " << named << "/" << secs.size() << " from POGO (" << pogo.size()
@@ -219,15 +263,6 @@ namespace ncg::pe {
             } catch (const FormatError&) {
                 return {};
             }
-        }
-
-        U32 derive_section_alignment(const Sections& secs)
-        {
-            U32 g = 0;
-            for (const auto& s : secs)
-                g = std::gcd(g, s.rva);
-
-            return g ? std::clamp<U32>(g & (~g + 1), 0x200, 0x10000) : 0x1000;
         }
 
         U32 derive_file_alignment(const Sections& secs, U32 size_of_headers)

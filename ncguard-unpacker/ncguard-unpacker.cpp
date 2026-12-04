@@ -1,12 +1,21 @@
 // ncguard-unpacker: recovers the original AMD64 PE image from an ncguard-packed executable.
-// Records are framed the same way for both codecs; only the outer layer and compressor differ:
-//   legacy: 48-byte XOR keys recovered from the stub + LZSS
-//   chacha: fixed ChaCha layers (primary layered or outer only) + raw DEFLATE
+// Records are framed the same way for every generation; the slot table, the outer layer and the
+// compressor differ:
+//   legacy:          plain slot table, 48-byte XOR keys recovered from the stub + LZSS
+//   chacha, g38:     slot table under per-slot keys, one set of ChaCha constants for every stream,
+//                    clear code-block entries + raw DEFLATE
+//   chacha, 2026-12: slot table with masked labels and a key block, a constant set per stream, an
+//                    inner stream of record 0 built from the carrier itself, AES-CTR code-block entries
+// Legacy and 2026-12 carriers give up their keys: the stub's stack frames (legacy XOR keys, 2026-12
+// stream parameters), the carrier's own bytes and the bbt module (code-block keys) are read from the
+// file and validated; the built-in key sets in chacha.cpp are a fallback for the ChaCha generations.
 
 #include "bbt.h"
 #include "chacha.h"
 #include "legacy.h"
+#include "masked.h"
 #include "pe.h"
+#include "stub.h"
 
 #include <iomanip>
 #include <iostream>
@@ -20,11 +29,21 @@ namespace ncg {
     namespace {
         enum class Codec { Legacy, ChaCha };
 
+        template <class Words>
+        Bytes little_endian(const Words& words)
+        {
+            Bytes b(4 * std::size(words));
+            for (std::size_t i = 0; i < std::size(words); ++i)
+                store_le(b.data() + 4 * i, words[i], 4);
+            return b;
+        }
+
         struct Decoder {
             const Bytes& data;
             Codec codec;
-            chacha::Variant variant;
-            std::size_t set;
+            chacha::Streams streams;
+            std::optional<std::size_t> set;
+            const chacha::Stream* inner;
             legacy::Keys keys;
 
             std::vector<Bytes> decode(const Row& row, std::size_t idx) const
@@ -45,7 +64,7 @@ namespace ncg {
                 Bytes buf(payload->begin(), payload->end());
 
                 if (is_chacha)
-                    chacha::strip(buf, idx, 0, variant, set);
+                    chacha::strip(buf, idx, 0, streams, inner);
                 else
                     legacy::strip(buf, keys, idx);
 
@@ -91,7 +110,7 @@ namespace ncg {
             if (argc < 2 || argc > 3) {
                 std::cout << "Usage: ncguard-unpacker <packed.exe> [outdir]\n"
                              "Default outdir: directory containing the unpacker executable.\n"
-                             "The payload codec (legacy XOR/LZSS or ChaCha20/raw-DEFLATE) is detected automatically.\n";
+                             "The generation (legacy XOR/LZSS, ChaCha20/raw-DEFLATE g38 or 2026-12) is detected automatically.\n";
                 return 2;
             }
 
@@ -104,38 +123,116 @@ namespace ncg {
             const pe::PackedHeaders packed = pe::parse_packed_headers(data);
             std::cout << "packed: " << path.string() << " (" << hex(data.size()) << " bytes)\n";
 
-            const auto rows = find_records_table(data);
-            std::cout << "records table: " << rows.size() << " rows\n";
+            // Slot table. The plain and per-slot-key layouts are located by scanning for rows; the masked-labels
+            // envelope of the 2026-12 generation leaves no periodic row bytes to find, so it is read from its
+            // locator gadget and key block instead.
+            std::vector<Row> rows;
+            masked::Envelope envelope;
+            bool masked_table = false;
+
+            try {
+                rows = find_records_table(data);
+            } catch (const FormatError& scan_error) {
+                try {
+                    rows = masked::find_records_table(data, envelope);
+                    masked_table = true;
+                } catch (const FormatError& envelope_error) {
+                    throw FormatError(std::string(scan_error.what()) + "; no masked-labels envelope either (" + envelope_error.what() + ")");
+                }
+            }
+
+            std::cout << "records table: " << rows.size() << " rows";
+
+            if (masked_table)
+                std::cout << " (masked labels: envelope at " << hex(envelope.blob) << ", key block at " << hex(envelope.block) << ")";
+
+            std::cout << '\n';
 
             for (std::size_t i = 0; i < rows.size(); ++i)
                 std::cout << "  [" << i << "] tag " << unsigned(rows[i].tag) << " ptr " << hex(rows[i].ptr) << " len "
                           << hex(rows[i].len) << " hash " << hex(rows[i].hash) << " name " << std::quoted(rows[i].name) << '\n';
 
-            const auto sel = chacha::detect(data, rows[0]);
-            const Codec codec = sel ? Codec::ChaCha : Codec::Legacy;
+            // Record 0's inner stream of the masked generation is built from the carrier's own first section.
+            const bool has_inner = masked_table && (envelope.key_offset || envelope.nonce_offset);
+            const chacha::Stream* inner = has_inner ? &envelope.inner : nullptr;
 
-            if (sel) {
+            // Stream parameters: recovered from the stub of a 2026-12 carrier and checked against its own
+            // slots; otherwise a built-in key set.
+            chacha::Streams streams;
+            std::optional<chacha::Selection> sel;
+            bool recovered = false;
+
+            if (masked_table) {
+                try {
+                    recovered = stub::recover_streams(data, rows, has_inner ? &envelope.inner : nullptr, streams);
+                } catch (const std::exception& e) {
+                    std::cout << "  [warn] stream recovery failed: " << e.what() << '\n';
+                }
+
+                if (!recovered)
+                    std::cout << "  [warn] stream parameters not recoverable from the stub; trying the built-in key sets\n";
+            }
+
+            if (!recovered) {
+                sel = chacha::detect(data, rows[0], inner);
+
+                // g38: the inner stream of record 0 belongs to the key set
+                const chacha::Stream* built_in = sel ? chacha::inner_of(*sel) : nullptr;
+
+                if (built_in)
+                    inner = built_in;
+            }
+
+            const Codec codec = recovered || sel ? Codec::ChaCha : Codec::Legacy;
+
+            if (masked_table) {
+                if (inner)
+                    std::cout << "primary inner stream from the carrier: material at " << hex(envelope.key_offset) << "/"
+                              << hex(envelope.nonce_offset) << ", constants " << hex_bytes(little_endian(inner->constants))
+                              << ", key " << hex_bytes(little_endian(inner->key)) << ", nonce "
+                              << hex_bytes(little_endian(inner->nonce)) << ", counter " << inner->counter0 << '\n';
+                else
+                    std::cout << "the carrier declares no inner stream for the primary\n";
+            }
+
+            if (recovered) {
+                std::cout << "payload codec: chacha20/raw-deflate; stream parameters recovered from the stub, "
+                             "validated against the containers\n";
+
+                for (const char* slot : { "record 0 outer", "other slots" }) {
+                    const chacha::Stream& s = slot[0] == 'r' ? streams.primary : streams.secondary;
+                    std::cout << "  " << slot << ": counter " << s.counter0 << ", constants " << hex_bytes(little_endian(s.constants))
+                              << ", key " << hex_bytes(little_endian(s.key)) << ", nonce " << hex_bytes(little_endian(s.nonce)) << '\n';
+                }
+            } else if (sel) {
                 std::cout << "payload codec: chacha20/raw-deflate, key-set " << chacha::key_set_name(sel->set)
                           << ", primary " << chacha::variant_name(sel->variant) << '\n';
+                streams = chacha::streams_of(*sel);
             } else {
                 // The record names are visible without the slot0 cipher, and the code-block slot
                 // is the legacy/modern discriminator: modern builds carry one, legacy builds (which
                 // may still have a bbt slot) do not. A code-block record we cannot decode means the
-                // packer-wide whole-image keys changed.
+                // stream parameters are neither recoverable from the stub nor built in.
                 const bool modern = std::any_of(rows.begin(), rows.end(), [](const Row& r) {
                     return r.name == chacha::kCodeBlockLabel;
                 });
 
-                if (modern)
-                    throw FormatError("records include a modern '" + std::string(chacha::kCodeBlockLabel) +
-                                      "' slot but none of the " + std::to_string(chacha::key_set_count()) +
-                                      " built-in ChaCha key-set(s) decode record 0 - the packer-wide whole-image keys "
-                                      "changed; add the new set to kKeySets in chacha.cpp (recovering them requires stub emulation)");
+                if (modern) {
+                    std::string why = "records include a modern '" + std::string(chacha::kCodeBlockLabel) +
+                                      "' slot but its stream parameters are not recoverable from the stub and none of the " +
+                                      std::to_string(chacha::key_set_count()) + " built-in ChaCha key-set(s) decodes record 0";
+
+                    if (inner)     // a masked-labels carrier: record 0's inner stream came from the file itself
+                        why += "; its inner stream, built from the first section at " + hex(envelope.key_offset) + "/" +
+                               hex(envelope.nonce_offset) + ", does not decode record 0 either";
+
+                    throw FormatError(why);
+                }
 
                 std::cout << "payload codec: xor/lzss (legacy)\n";
             }
 
-            const Decoder decoder{ data, codec, sel ? sel->variant : chacha::Variant::Layered, sel ? sel->set : 0,
+            const Decoder decoder{ data, codec, streams, sel ? std::optional<std::size_t>(sel->set) : std::nullopt, inner,
                                    codec == Codec::Legacy ? legacy::extract_keys(data, rows) : legacy::Keys{} };
 
             std::vector<pe::Module> modules;
@@ -179,7 +276,12 @@ namespace ncg {
                     try {
                         km = bbt::derive_key(*bbt_module);
                         std::cout << "  code-block key derived from bbt: key " << hex_bytes(km->key) << " nonce "
-                                  << hex_bytes(km->nonce) << " counter " << km->counter << '\n';
+                                  << hex_bytes(km->nonce) << " counter " << km->counter;
+
+                        if (km->constants != chacha::kConstants)     // 2026-12: the constants are a cipher parameter
+                            std::cout << ", constants " << hex_bytes(little_endian(km->constants));
+
+                        std::cout << '\n';
                     } catch (const std::exception& e) {
                         std::cout << "  [warn] bbt key derivation failed: " << e.what() << '\n';
                     }
@@ -188,16 +290,40 @@ namespace ncg {
                 if (!km)
                     std::cout << "  [warn] falling back to the built-in code-block key\n";
 
-                const auto cb = km ? chacha::parse_code_block(*code_block, *km) : chacha::parse_code_block(*code_block, decoder.set);
-                std::vector<pe::Patch> patches;
-                patches.reserve(cb.entries.size());
+                // The entry key of the AES-CTR layout comes from the bbt module when there is one.
+                const pe::Module* bbt = bbt_module ? &*bbt_module : nullptr;
+                std::string note;
+                std::optional<chacha::CodeBlock> cb;
 
-                for (const auto& e : cb.entries)
+                if (km) {
+                    cb = chacha::parse_code_block(*code_block, *km, bbt, &note);
+                } else {
+                    for (std::size_t set = 0; set < chacha::key_set_count() && !cb; ++set) {
+                        if (!chacha::has_code_block_stream(set))
+                            continue;
+
+                        try {
+                            cb = chacha::parse_code_block(*code_block, set, bbt, &note);
+                        } catch (const FormatError&) {}
+                    }
+
+                    if (!cb)
+                        throw FormatError("code-block: no built-in key set decodes the table");
+                }
+
+                if (!note.empty())
+                    std::cout << "  " << note << '\n';
+
+                std::vector<pe::Patch> patches;
+                patches.reserve(cb->entries.size());
+
+                for (const auto& e : cb->entries)
                     patches.push_back({ e.rva, e.bytes });
 
                 pe::apply_patches(main_module.sections, patches);
-                std::cout << "  code-block: restored " << patches.size() << " function entries\n";
-            } else if (codec == Codec::ChaCha && decoder.variant == chacha::Variant::Layered) {
+                std::cout << "  code-block: restored " << patches.size() << " function entries"
+                          << (cb->decoded.empty() ? "" : " (AES-CTR entries)") << '\n';
+            } else if (codec == Codec::ChaCha && decoder.inner) {
                 throw FormatError("code-block: layered ChaCha carrier has no code-block record");
             }
 

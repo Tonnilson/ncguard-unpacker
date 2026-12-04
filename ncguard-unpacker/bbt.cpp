@@ -17,6 +17,9 @@ namespace ncg::bbt {
         constexpr std::size_t kMaxCandidates = 32, kInsnBudget = 250000;
         constexpr U64 kTimeoutUs = 10'000'000;
 
+        // Shared prologue of both generations' cipher routines:
+        //   g38:     f(buf, len, key*, nonce*, counter)
+        //   2026-12: f(buf, len, constants*, key*, nonce*, counter)
         constexpr std::array<Byte, 22> kWrapperPrefix = {
             0x4c, 0x89, 0x4c, 0x24, 0x20, 0x4c, 0x89, 0x44, 0x24, 0x18, 0x89, 0x54,
             0x24, 0x10, 0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x81, 0xec
@@ -35,6 +38,7 @@ namespace ncg::bbt {
         struct Result {
             chacha::KeyMaterial km;
             U32 call_rva, wrapper_rva, block_rva;
+            bool block_from_parameter; // 2026-12: the constants are handed over by pointer, no block primitive to find
             U64 insns;
         };
 
@@ -194,26 +198,52 @@ namespace ncg::bbt {
             uc_reg_read(uc, UC_X86_REG_R9, &r9);
             uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
 
-            if (r8 != kFrame + e->key_off || r9 != kFrame + e->nonce_off || rsp != kFrame || r9 + 12 > stack_end) {
+            Result r;
+            r.call_rva = U32(rva64);
+            r.wrapper_rva = U32(target);
+            r.block_from_parameter = false;
+            r.block_rva = 0;
+            U64 key = 0, nonce = 0, counter = 0;
+
+            if (r8 == kFrame + e->key_off && r9 == kFrame + e->nonce_off && rsp == kFrame) {
+                // g38: f(buf, len, key*, nonce*, counter); the constants are built inside the callee.
+                key = r8;
+                nonce = r9;
+                counter = kFrame + 0x20;
+
+                const auto block = find_block_primitive(*e, U32(target));
+                if (!block) {
+                    stop(*e, "cannot locate the cipher block primitive", uc);
+                    return;
+                }
+
+                r.block_rva = *block;
+            } else if (r9 == kFrame + e->key_off && rsp == kFrame && kStackBase <= r8 && r8 + 16 <= stack_end) {
+                // 2026-12: f(buf, len, constants*, key*, nonce*, counter) with the nonce and the counter on the stack.
+                key = r9;
+                counter = rsp + 0x28;
+                r.block_from_parameter = true;
+
+                if (uc_mem_read(uc, rsp + 0x20, &nonce, 8) != UC_ERR_OK ||
+                    uc_mem_read(uc, r8, r.km.constants.data(), r.km.constants.size() * 4) != UC_ERR_OK) {
+                    stop(*e, "cannot read cipher parameters from the stack", uc);
+                    return;
+                }
+            } else {
                 stop(*e, "cipher ABI does not reference the located stack arrays", uc);
                 return;
             }
 
-            const auto block = find_block_primitive(*e, U32(target));
-            if (!block) {
-                stop(*e, "cannot locate the cipher block primitive", uc);
+            if (nonce != kFrame + e->nonce_off || nonce + 12 > stack_end) {
+                stop(*e, "cipher ABI does not reference the located stack arrays", uc);
                 return;
             }
 
-            Result r;
-            r.call_rva = U32(rva64);
-            r.wrapper_rva = U32(target);
-            r.block_rva = *block;
             r.insns = e->insns;
 
-            if (uc_mem_read(uc, r8, r.km.key.data(), r.km.key.size()) != UC_ERR_OK ||
-                uc_mem_read(uc, r9, r.km.nonce.data(), r.km.nonce.size()) != UC_ERR_OK ||
-                uc_mem_read(uc, kFrame + 0x20, &r.km.counter, 4) != UC_ERR_OK) {
+            if (uc_mem_read(uc, key, r.km.key.data(), r.km.key.size()) != UC_ERR_OK ||
+                uc_mem_read(uc, nonce, r.km.nonce.data(), r.km.nonce.size()) != UC_ERR_OK ||
+                uc_mem_read(uc, counter, &r.km.counter, 4) != UC_ERR_OK) {
                 stop(*e, "cannot read cipher parameters from the stack", uc);
                 return;
             }
@@ -333,8 +363,8 @@ namespace ncg::bbt {
         if (!found)
             throw FormatError("bbt: no candidate reached the cipher call:" + rejected);
 
-        std::cout << "  bbt: key-installation routine emulated from " << hex(found->call_rva)
-                  << " (wrapper " << hex(found->wrapper_rva) << ", block " << hex(found->block_rva) << ", "
+        std::cout << "  bbt: key-installation routine emulated from " << hex(found->call_rva) << " (wrapper " << hex(found->wrapper_rva)
+                  << (found->block_from_parameter ? ", constants passed by pointer" : ", block " + hex(found->block_rva)) << ", "
                   << found->insns << " insns, " << cands.size() << " candidate(s))\n";
         return found->km;
     }

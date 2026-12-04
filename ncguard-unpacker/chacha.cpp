@@ -1,5 +1,7 @@
 #include "chacha.h"
 
+#include "masked.h"
+
 #include <array>
 #include <bit>
 #include <cstring>
@@ -7,41 +9,56 @@
 
 namespace ncg::chacha {
     namespace {
-        // ChaCha20 with non-standard constants; keystream for stream offset pos uses counter 1 + pos / 64.
-        //   record 0: layer 0 at pos, then layer 2 at pos + 64   others: layer 1   code-block: derived or layer 3 at 64
-        struct Layer {
-            std::array<U32, 8> key;
-            std::array<U32, 3> nonce;
+        // Every layer is one ChaCha20 stream; the keystream for stream offset pos uses counter counter0 + pos / 64.
+        //   record 0: stream 0 at pos, then stream 2 (the carrier's own inner stream, or the built-in one)
+        //   others:   stream 1          code-block: derived from bbt, else stream 3
+        struct StreamHex {
+            std::array<U32, 4> constants;
+            std::string_view key, nonce;
+            U32 counter0;
         };
 
         struct KeySetHex {
             std::string_view name;
-            std::array<std::pair<std::string_view, std::string_view>, 4> layer;
+            std::array<StreamHex, 4> stream;
+            bool inner_from_file;     // stream 2 is built from the carrier's first section instead (masked::Envelope)
         };
 
-        constexpr std::array<KeySetHex, 1> kKeySets = { {
+        constexpr std::array<KeySetHex, 2> kKeySets = { {
             { "g38", { {
-                { "1ab763f528d18e42963ce471ad59c28734fb6d15a84ed39257c62bf169833de7", "d824a651ef7319c48b36f165" },
-                { "92e547b31d68fa25c9743ba1865fd429be6317c84af29536ad71e852cb1984d7", "a37f12e94b81d635c75af268" },
-                { "e62b9541fc73a816d25e8934c762fb1da34875ce57b923e16ad4823fac19f564", "b53ef842d719a46ce1852b97" },
-                { "7be429a6d1538f36c2954af761be18d5832cfa4769b3e82594cd517ea238f164", "c532f86da1479e23db7418e6" },
-            } } },
+                { kConstants, "1ab763f528d18e42963ce471ad59c28734fb6d15a84ed39257c62bf169833de7", "d824a651ef7319c48b36f165", 1 },
+                { kConstants, "92e547b31d68fa25c9743ba1865fd429be6317c84af29536ad71e852cb1984d7", "a37f12e94b81d635c75af268", 1 },
+                { kConstants, "e62b9541fc73a816d25e8934c762fb1da34875ce57b923e16ad4823fac19f564", "b53ef842d719a46ce1852b97", 2 },
+                { kConstants, "7be429a6d1538f36c2954af761be18d5832cfa4769b3e82594cd517ea238f164", "c532f86da1479e23db7418e6", 2 },
+            } }, false },
+            // 2026-12: a constant set per stream, passed to the cipher by pointer; the inner layer of record 0
+            // is not stored anywhere (see masked::Envelope).
+            { "masked", { {
+                { { 0x5813a6d9, 0xc47b2e91, 0x3a8d17b2, 0x9f26c845 }, "0db6357e812a4fc92f6c7b3a94e1d852845be3296cf4178a0be7148ad5926c3f", "086f3ac517e9824bb3c984e1", 1 },
+                { { 0x57c18f34, 0xe39642b8, 0x14b573e9, 0x9a28d671 }, "6fe0b258c4913d7a185ec7932a8f64d1a0d7531f6eb2894cd2f3618a4b7c259e", "b0f6932e4ca7185d0f3cd587", 1 },
+                { kConstants, {}, {}, 2 },
+                { { 0x3f72b0d5, 0x8e4a19c7, 0x59c3e714, 0xa61d48e2 }, "7be429a6d1538f36c2954af761be18d5832cfa4769b3e82594cd517ea238f164", "c532f86da1479e23db7418e6", 2 },
+            } }, true },
         } };
 
-        const std::array<Layer, 4>& layers(std::size_t set)
+        const std::array<Stream, 4>& layers(std::size_t set)
         {
             static const auto table = [] {
-                std::array<std::array<Layer, 4>, kKeySets.size()> out{};
+                std::array<std::array<Stream, 4>, kKeySets.size()> out{};
 
                 for (std::size_t s = 0; s < kKeySets.size(); ++s)
                     for (std::size_t i = 0; i < 4; ++i) {
-                        const Bytes key = from_hex(kKeySets[s].layer[i].first), nonce = from_hex(kKeySets[s].layer[i].second);
+                        const auto& h = kKeySets[s].stream[i];
+                        if (h.key.empty()) {
+                            out[s][i].counter0 = h.counter0;
+                            continue;
+                        }
 
-                        for (std::size_t w = 0; w < 8; ++w)
-                            out[s][i].key[w] = load_u32(&key[w * 4]);
+                        std::array<Byte, 16> constants;
+                        for (std::size_t w = 0; w < 4; ++w)
+                            store_le(constants.data() + 4 * w, h.constants[w], 4);
 
-                        for (std::size_t w = 0; w < 3; ++w)
-                            out[s][i].nonce[w] = load_u32(&nonce[w * 4]);
+                        out[s][i] = make_stream(constants, from_hex(h.key), from_hex(h.nonce), h.counter0);
                     }
 
                 return out;
@@ -52,13 +69,13 @@ namespace ncg::chacha {
 
         using Block = std::array<Byte, 64>;
 
-        void block(const Layer& layer, U32 counter, Block& out)
+        void block(const Stream& s, U32 counter, Block& out)
         {
             std::array<U32, 16> state;
-            std::copy(kConstants.begin(), kConstants.end(), state.begin());
-            std::copy(layer.key.begin(), layer.key.end(), state.begin() + 4);
+            std::copy(s.constants.begin(), s.constants.end(), state.begin());
+            std::copy(s.key.begin(), s.key.end(), state.begin() + 4);
             state[12] = counter;
-            std::copy(layer.nonce.begin(), layer.nonce.end(), state.begin() + 13);
+            std::copy(s.nonce.begin(), s.nonce.end(), state.begin() + 13);
 
             std::array<U32, 16> x = state;
 
@@ -78,16 +95,16 @@ namespace ncg::chacha {
                 store_le(&out[i * 4], x[i] + state[i], 4);
         }
 
-        // XORs `first` at pos and, if given, `second` at pos + 64 (the same phase, counter + 1).
-        void xor_serial(std::span<Byte> data, U64 pos, const Layer& first, const Layer* second)
+        // XORs `first` at pos and, if given, `second` at the same pos (each with its own counter base).
+        void xor_serial(std::span<Byte> data, U64 pos, const Stream& first, const Stream* second)
         {
             Block ks, ks2;
             for (std::size_t i = 0; i < data.size();) {
-                const U32 counter = U32(1 + pos / 64);
-                block(first, counter, ks);
+                const U32 counter = U32(pos / 64);
+                block(first, first.counter0 + counter, ks);
 
                 if (second) {
-                    block(*second, counter + 1, ks2);
+                    block(*second, second->counter0 + counter, ks2);
 
                     for (std::size_t k = 0; k < 64; ++k)
                         ks[k] ^= ks2[k];
@@ -103,12 +120,13 @@ namespace ncg::chacha {
             }
         }
 
-        void xor_layers(std::span<Byte> data, U64 pos, const Layer& first, const Layer* second)
+        void xor_layers(std::span<Byte> data, U64 pos, const Stream& first, const Stream* second)
         {
             if (data.empty())
                 return;
 
-            if (1 + (pos + data.size() - 1) / 64 + (second ? 1 : 0) > std::numeric_limits<U32>::max())
+            const U64 last = (pos + data.size() - 1) / 64;
+            if (first.counter0 + last > std::numeric_limits<U32>::max() || (second && second->counter0 + last > std::numeric_limits<U32>::max()))
                 throw FormatError("chacha counter out of range");
 
             constexpr std::size_t kChunk = 1 << 20;
@@ -349,15 +367,10 @@ namespace ncg::chacha {
 
             void codes(const Huffman& lit, const Huffman& dist)
             {
-                static constexpr std::array<U16, 29> kLenBase = {
-                    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
-                static constexpr std::array<Byte, 29> kLenExtra = {
-                    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
-                static constexpr std::array<U16, 30> kDistBase = {
-                    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
-                    1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
-                static constexpr std::array<Byte, 30> kDistExtra = {
-                    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+                static constexpr std::array<U16, 29> kLenBase = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+                static constexpr std::array<Byte, 29> kLenExtra = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+                static constexpr std::array<U16, 30> kDistBase = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+                static constexpr std::array<Byte, 30> kDistExtra = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
 
                 Byte* out = out_.data();
                 for (;;) {
@@ -409,30 +422,20 @@ namespace ncg::chacha {
             Bytes out_;
         };
 
-        // Plain ChaCha from km.counter at stream offset 0.
+        // The stream derived from bbt's key-installation routine, from km.counter at stream offset 0.
         void xor_stream(std::span<Byte> data, const KeyMaterial& km)
         {
-            if (data.empty())
-                return;
+            Stream s;
+            s.constants = km.constants;
+            s.counter0 = km.counter;
 
-            if (U64(km.counter) + (data.size() - 1) / 64 > std::numeric_limits<U32>::max())
-                throw FormatError("chacha counter out of range");
-
-            Layer l;
             for (std::size_t w = 0; w < 8; ++w)
-                l.key[w] = load_u32(&km.key[w * 4]);
+                s.key[w] = load_u32(&km.key[w * 4]);
 
             for (std::size_t w = 0; w < 3; ++w)
-                l.nonce[w] = load_u32(&km.nonce[w * 4]);
+                s.nonce[w] = load_u32(&km.nonce[w * 4]);
 
-            Block ks;
-            for (std::size_t i = 0; i < data.size(); i += 64) {
-                block(l, km.counter + U32(i / 64), ks);
-                const std::size_t m = std::min<std::size_t>(data.size() - i, 64);
-
-                for (std::size_t k = 0; k < m; ++k)
-                    data[i + k] ^= ks[k];
-            }
+            xor_layers(data, 0, s, nullptr);
         }
 
         Bytes join_regions(const std::vector<Bytes>& regions)
@@ -444,27 +447,28 @@ namespace ncg::chacha {
         }
 
         // Stream: { u32 rva, u32 len (16..24), u32 field, byte[len], u32 0 }..., then 16 zero bytes.
-        CodeBlock finish_code_block(Bytes stream)
+        // Leaves `stream` untouched when it throws.
+        CodeBlock clear_code_block(Bytes& stream)
         {
-            CodeBlock cb{ std::move(stream), {} };
-            const View v(cb.stream);
+            CodeBlock cb;
+            const View v(stream);
             std::size_t cursor = 0;
 
-            while (cursor + 16 <= cb.stream.size()) {
+            while (cursor + 16 <= stream.size()) {
                 const U32 rva = v.d(cursor), len = v.d(cursor + 4);
                 if (!rva)
                     break;
 
                 const std::size_t end = cursor + 12 + len;
-                if (len < 16 || len > 24 || end + 4 > cb.stream.size() || v.d(end))
+                if (len < 16 || len > 24 || end + 4 > stream.size() || v.d(end))
                     throw FormatError("code-block: malformed entry at stream offset " + hex(cursor));
 
-                cb.entries.push_back({ rva, std::span<const Byte>(cb.stream).subspan(cursor + 12, len) });
+                cb.entries.push_back({ rva, std::span<const Byte>(stream).subspan(cursor + 12, len) });
                 cursor = end + 4;
             }
 
-            if (cb.entries.empty() || cb.stream.size() - cursor != 16 ||
-                std::any_of(cb.stream.begin() + std::ptrdiff_t(cursor), cb.stream.end(), [](Byte b) { return b != 0; }))
+            if (cb.entries.empty() || stream.size() - cursor != 16 ||
+                std::any_of(stream.begin() + std::ptrdiff_t(cursor), stream.end(), [](Byte b) { return b != 0; }))
                 throw FormatError("code-block: expected entries followed by a 16-byte zero terminator");
 
             std::sort(cb.entries.begin(), cb.entries.end(), [](const CodeEntry& a, const CodeEntry& b) { return a.rva < b.rva; });
@@ -472,8 +476,46 @@ namespace ncg::chacha {
                 if (cb.entries[k].rva < U64(cb.entries[k - 1].rva) + cb.entries[k - 1].bytes.size())
                     throw FormatError("code-block: overlapping entry at " + hex(cb.entries[k].rva));
 
+            cb.stream = std::move(stream);
             return cb;
         }
+
+        // Clear entries (2026-11 and earlier), else the AES-CTR entries of the 2026-12 generation.
+        CodeBlock finish_code_block(Bytes stream, const pe::Module* bbt, std::string* note)
+        {
+            std::string clear;
+            try {
+                return clear_code_block(stream);
+            } catch (const FormatError& e) {
+                clear = e.what();
+            }
+
+            try {
+                return masked::decode_code_block(std::move(stream), bbt, note);
+            } catch (const FormatError& e) {
+                throw FormatError(std::string(e.what()) + " (and not clear entries: " + clear + ")");
+            }
+        }
+    }
+
+    Stream make_stream(std::span<const Byte> constants, std::span<const Byte> key, std::span<const Byte> nonce, U32 counter0)
+    {
+        if (constants.size() != 16 || key.size() != 32 || nonce.size() != 12)
+            throw FormatError("a ChaCha stream needs 16 constant, 32 key and 12 nonce bytes");
+
+        Stream s;
+        s.counter0 = counter0;
+
+        for (std::size_t w = 0; w < 4; ++w)
+            s.constants[w] = load_u32(constants.data() + 4 * w);
+
+        for (std::size_t w = 0; w < 8; ++w)
+            s.key[w] = load_u32(key.data() + 4 * w);
+
+        for (std::size_t w = 0; w < 3; ++w)
+            s.nonce[w] = load_u32(nonce.data() + 4 * w);
+
+        return s;
     }
 
     std::size_t key_set_count()
@@ -486,18 +528,85 @@ namespace ncg::chacha {
         return kKeySets[set].name;
     }
 
+    bool inner_from_file(std::size_t set)
+    {
+        return kKeySets[set].inner_from_file;
+    }
+
+    bool has_code_block_stream(std::size_t set)
+    {
+        return !kKeySets[set].stream[3].key.empty();
+    }
+
     const char* variant_name(Variant v)
     {
         return v == Variant::Layered ? "outer + inner" : "outer only";
     }
 
-    void strip(std::span<Byte> data, std::size_t idx, U64 pos, Variant v, std::size_t set)
+    Streams streams_of(const Selection& sel)
     {
-        const auto& l = layers(set);
+        return Streams{ layers(sel.set)[0], layers(sel.set)[1] };
+    }
+
+    const Stream* inner_of(const Selection& sel)
+    {
+        return sel.variant == Variant::Layered && !kKeySets[sel.set].inner_from_file ? &layers(sel.set)[2] : nullptr;
+    }
+
+    void strip(std::span<Byte> data, std::size_t idx, U64 pos, const Streams& streams, const Stream* inner)
+    {
         if (idx == 0)
-            xor_layers(data, pos, l[0], v == Variant::Layered ? &l[2] : nullptr);
+            xor_layers(data, pos, streams.primary, inner);
         else
-            xor_layers(data, pos, l[1], nullptr);
+            xor_layers(data, pos, streams.secondary, nullptr);
+    }
+
+    bool trailer_decodes(std::span<const Byte> payload, const Stream& outer, const Stream* inner)
+    {
+        if (payload.size() < 4)
+            return false;
+
+        std::array<Byte, 4> tail;
+        std::copy_n(payload.end() - 4, 4, tail.begin());
+
+        const U64 pos = payload.size() - 4;
+        Block ks;
+
+        for (const Stream* s : { &outer, inner }) {
+            if (!s)
+                continue;
+
+            block(*s, s->counter0 + U32(pos / 64), ks);
+
+            for (std::size_t k = 0; k < 4; ++k)
+                tail[k] ^= ks[pos % 64 + k];
+        }
+
+        return load_u32(tail.data()) == kContainerTrailer;
+    }
+
+    bool fits(std::span<const Byte> payload, const Streams& streams, const Stream* inner)
+    {
+        if (payload.size() < kFrameHeader + 4 || !trailer_decodes(payload, streams.primary, inner))
+            return false;
+
+        Bytes part(payload.begin(), payload.begin() + kFrameHeader);
+        strip(part, 0, 0, streams, inner);
+        const U32 comp = load_u32(&part[0]), decomp = load_u32(&part[4]), seed = load_u32(&part[8]);
+
+        if (!comp || !decomp || comp > payload.size() - kFrameHeader - 4)
+            return false;
+
+        part.assign(payload.begin() + kFrameHeader, payload.begin() + kFrameHeader + comp);
+        strip(part, 0, kFrameHeader, streams, inner);
+        xor_frame_body(part, comp ^ decomp ^ seed);
+
+        try {
+            inflate(part, decomp);
+            return true;
+        } catch (const FormatError&) {
+            return false;
+        }
     }
 
     Bytes inflate(std::span<const Byte> in, U32 expected_size)
@@ -508,68 +617,48 @@ namespace ncg::chacha {
         return Inflater(in, expected_size).run();
     }
 
-    std::optional<Selection> detect(const Bytes& data, const Row& row0)
+    std::optional<Selection> detect(const Bytes& data, const Row& row0, const Stream* inner)
     {
         const auto payload = payload_of(data, row0);
 
         if (!payload || row0.len < kFrameHeader + 4)
             return {};
 
-        auto fits = [&](Variant v, std::size_t set) {
-            std::array<Byte, 4> trailer;
-            std::copy_n(payload->end() - 4, 4, trailer.begin());
-            strip(trailer, 0, row0.len - 4, v, set);
-
-            if (load_u32(trailer.data()) != kContainerTrailer)
-                return false;
-
-            std::array<Byte, kFrameHeader> header;
-            std::copy_n(payload->begin(), kFrameHeader, header.begin());
-
-            strip(header, 0, 0, v, set);
-
-            const U32 comp = load_u32(&header[0]), decomp = load_u32(&header[4]), seed = load_u32(&header[8]);
-
-            if (!comp || !decomp || comp > row0.len - kFrameHeader - 4)
-                return false;
-
-            Bytes body(payload->begin() + kFrameHeader, payload->begin() + kFrameHeader + comp);
-            strip(body, 0, kFrameHeader, v, set);
-            xor_frame_body(body, comp ^ decomp ^ seed);
-
-            try {
-                inflate(body, decomp);
-                return true;
-            } catch (const FormatError&) {
-                return false;
-            }
-        };
-
         std::optional<Selection> found;
 
-        for (std::size_t set = 0; set < kKeySets.size(); ++set)
-            for (const Variant v : { Variant::Layered, Variant::OuterOnly })
-                if (fits(v, set)) {
+        for (std::size_t set = 0; set < kKeySets.size(); ++set) {
+            const Streams streams = streams_of(Selection{ Variant::Layered, set });
+
+            // Without the carrier's inner stream both variants strip the same single layer.
+            for (const Variant v : { Variant::Layered, Variant::OuterOnly }) {
+                const Stream* second = v == Variant::Layered ? (kKeySets[set].inner_from_file ? inner : &layers(set)[2]) : nullptr;
+
+                if (v == Variant::Layered && kKeySets[set].inner_from_file && !inner)
+                    continue;
+
+                if (fits(*payload, streams, second)) {
                     if (found)
                         throw FormatError("record 0 decodes under more than one ChaCha key-set/variant - ambiguous");
 
                     found = Selection{ v, set };
                 }
+            }
+        }
 
         return found;
     }
 
-    CodeBlock parse_code_block(const std::vector<Bytes>& regions, std::size_t set)
+    CodeBlock parse_code_block(const std::vector<Bytes>& regions, std::size_t set, const pe::Module* bbt, std::string* note)
     {
         Bytes stream = join_regions(regions);
-        xor_layers(stream, 64, layers(set)[3], nullptr);
-        return finish_code_block(std::move(stream));
+        xor_layers(stream, 0, layers(set)[3], nullptr);
+        return finish_code_block(std::move(stream), bbt, note);
     }
 
-    CodeBlock parse_code_block(const std::vector<Bytes>& regions, const KeyMaterial& km)
+    CodeBlock parse_code_block(const std::vector<Bytes>& regions, const KeyMaterial& km, const pe::Module* bbt, std::string* note)
     {
         Bytes stream = join_regions(regions);
         xor_stream(stream, km);
-        return finish_code_block(std::move(stream));
+        return finish_code_block(std::move(stream), bbt, note);
     }
 }
