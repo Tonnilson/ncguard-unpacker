@@ -137,6 +137,7 @@
     <ClCompile Include="crypto.cpp" />
     <ClCompile Include="masked.cpp" />
     <ClCompile Include="stub.cpp" />
+    <ClCompile Include="fullslot.cpp" />
     <ClCompile Include="bbt.cpp" />
     <ClCompile Include="pe.cpp" />
   </ItemGroup>
@@ -148,6 +149,7 @@
     <ClInclude Include="crypto.h" />
     <ClInclude Include="masked.h" />
     <ClInclude Include="stub.h" />
+    <ClInclude Include="fullslot.h" />
     <ClInclude Include="bbt.h" />
     <ClInclude Include="pe.h" />
   </ItemGroup>

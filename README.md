@@ -4,13 +4,14 @@ Static unpacker for ncguard-packed AMD64 executables (e.g. Blade & Soul's `BNSR.
 packed file, decrypts and decompresses the embedded modules, and writes the main module back out as
 a loadable PE. Nothing is executed and nothing but the final binary is written to disk.
 
-Three generations are detected automatically:
+Four generations are detected automatically:
 
 | Generation | Slot table | Record 0 | Code-block entries |
 |---|---|---|---|
 | legacy (BNSR) | plain | XOR48 + LZSS | none |
 | ChaCha, g38 (2026-11) | per-slot XOR keys | two fixed ChaCha layers + raw DEFLATE | clear, under one more ChaCha layer |
 | ChaCha, 2026-12 | masked labels, key block | outer ChaCha layer + an inner stream built from the carrier itself | AES-128-CTR under a per-entry key |
+| ChaCha, 2026-12-09 | masked slots behind the relocation directory (a full mask per slot) | outer layer from the loader's inline parameter records + a derived inner stream (counter 1) | AES-128-CTR, the length field counting a 4-byte decrypted prefix |
 
 ## Usage
 
@@ -40,7 +41,11 @@ Then build `ncguard-unpacker.sln` (Release | x64).
 
 1. Locate the records table that describes each packed payload. Older carriers are scanned for
    their rows. The 2026-12 generation masks the row bytes, so its envelope is found through a
-   `call $+5; pop rax; add rax, 8; ret` locator and read with its 0x128-byte key block.
+   `call $+5; pop rax; add rax, 8; ret` locator and read with its 0x128-byte key block. The
+   2026-12-09 generation anchors its table at the Base Relocation directory: the one DIR64 slot
+   holding the image base bounds the search, the TLS runtime state (behind the single import's IAT)
+   mirrors every descriptor 13 times and thereby identifies the descriptor array, and each slot is
+   unmasked with its own 33-byte mask from a table after the array.
 2. Detect the generation and the payload codec.
    - Legacy: extract `KEY0`/`KEYN` from the stub's stack-built key bytes, validated against the records.
    - ChaCha, g38: try the built-in key set; record 0 has two fixed layers or the outer one only.
@@ -52,15 +57,25 @@ Then build `ncguard-unpacker.sln` (Release | x64).
      at two offsets the envelope names, and its counter is found the same way. The 2026-12 key set in
      `chacha.cpp` is only a fallback for a carrier whose stub cannot be read; the report says when it
      was used.
+   - ChaCha, 2026-12-09: nothing is built in either. The loader reads its ChaCha inputs from inline
+     data records in its own code, each pointed at by a backward `call rel32` whose return address is
+     the data: two 200-byte records hold the outer streams (counter 1), and a pair of records between
+     the descriptor array and the slot masks - paired through complementary high words - names the
+     offsets of record 0's inner material. The inner stream is derived from those bytes (rotating
+     accumulators seeded through `0x9e3779b1`); every candidate is validated against the containers.
 3. Strip each payload's outer layer (XOR or ChaCha) and decompress its regions (LZSS or raw DEFLATE).
 4. Reassemble module images from their sections; the largest module is the game itself. For
    ChaCha carriers, restore the function entries from the `code-block` record. Its table sits under
    one more ChaCha layer whose key the bbt module installs at run time; the unpacker emulates that
    routine to get it. Since 2026-12 each entry is also AES-128-CTR encrypted under a key derived
-   from its own 50 metadata bytes with a keyed BLAKE2s. The 32-byte key of that BLAKE2s is read from
-   the bbt module as well: its routine stores the key one immediate byte at a time, each XOR the same
-   constant, so every such run of stores is tried and the decoded entries decide. The built-in
-   values (`chacha.cpp`, `masked.cpp`) are fallbacks and are reported as such.
+   from its own metadata bytes with a keyed BLAKE2s; since 2026-12-09 the record's length field
+   counts a 4-byte prefix that is decrypted but discarded, and the table layout differs accordingly
+   (both layouts are tried, decided by record 0). The 32-byte BLAKE2s key of the 2026-12 layout is
+   read from the bbt module: its routine stores the key one immediate byte at a time, each XOR the
+   same constant, so every such run of stores is tried and the decoded entries decide. The 2026-12-09
+   module hides its keys differently (a derived keystream, no immediate stores), so that layout uses
+   its built-in key for now and says so. The built-in values (`chacha.cpp`, `masked.cpp`) are
+   fallbacks and are reported as such.
 5. Read entry point, image base, characteristics and data directories from the module's compact
    header.
 6. Write a normal file-aligned PE on top of the packed file's DOS stub, Rich header and NT headers,
@@ -75,8 +90,9 @@ Then build `ncguard-unpacker.sln` (Release | x64).
 | `container.*` | records table and frame splitting (shared by all generations) |
 | `legacy.*` | `ncg::legacy`: XOR key recovery, LZSS |
 | `chacha.*` | `ncg::chacha`: ChaCha streams (constants and counter per key set), raw inflate, detection, code-block |
-| `masked.*` | `ncg::masked`: the 2026-12 envelope (locator, key block, masked labels), record 0's inner stream, AES-CTR code-block entries and their key, recovered from the bbt module |
+| `masked.*` | `ncg::masked`: the 2026-12 envelope (locator, key block, masked labels), record 0's inner stream, AES-CTR code-block entries in both record layouts and their key, recovered from the bbt module where possible |
 | `stub.*` | `ncg::stub`: the 2026-12 outer ChaCha streams, recovered from the stub's stack frames and validated against the carrier's containers (Unicorn) |
+| `fullslot.*` | `ncg::fullslot`: the 2026-12-09 "masked slots" carrier: TLS/import/relocation validation, descriptor table via the runtime-state mirrors, stream parameters from the loader's inline records |
 | `crypto.*` | `ncg::crypto`: AES-128-CTR and keyed BLAKE2s |
 | `bbt.*` | `ncg::bbt`: per-file code-block key derivation from the carrier's `bbt` module (both cipher ABIs) |
 | `pe.*` | `ncg::pe`: module extraction, code-block patching, PE rebuild |
@@ -90,6 +106,9 @@ Then build `ncguard-unpacker.sln` (Release | x64).
   per stream, inner stream from the carrier, AES-CTR entries; 5,975 entries restored; every stream and
   key read from the file itself)
 - bb64.dll [2026.12.04.301] (2026-12 DLL carrier of the same build: outer stream only, no inner layer)
+- AION2.exe GLOBAL [2.0.15.0.2026120901], build 2026.12.09 (2026-12-09: masked slots, inline stream
+  parameter records, derived inner stream, prefixed AES-CTR entries; 5,975 entries restored; every
+  stream read from the file itself)
 
 ## Disclaimer
 

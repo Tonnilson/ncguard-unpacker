@@ -39,6 +39,9 @@
     <ClCompile Include="stub.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="fullslot.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="pe.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -63,6 +66,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="stub.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="fullslot.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="pe.h">

@@ -1,17 +1,22 @@
 // ncguard-unpacker: recovers the original AMD64 PE image from an ncguard-packed executable.
 // Records are framed the same way for every generation; the slot table, the outer layer and the
 // compressor differ:
-//   legacy:          plain slot table, 48-byte XOR keys recovered from the stub + LZSS
-//   chacha, g38:     slot table under per-slot keys, one set of ChaCha constants for every stream,
-//                    clear code-block entries + raw DEFLATE
-//   chacha, 2026-12: slot table with masked labels and a key block, a constant set per stream, an
-//                    inner stream of record 0 built from the carrier itself, AES-CTR code-block entries
-// Legacy and 2026-12 carriers give up their keys: the stub's stack frames (legacy XOR keys, 2026-12
-// stream parameters), the carrier's own bytes and the bbt module (code-block keys) are read from the
-// file and validated; the built-in key sets in chacha.cpp are a fallback for the ChaCha generations.
+//   legacy:            plain slot table, 48-byte XOR keys recovered from the stub + LZSS
+//   chacha, g38:       slot table under per-slot keys, one set of ChaCha constants for every stream,
+//                      clear code-block entries + raw DEFLATE
+//   chacha, 2026-12:   slot table with masked labels and a key block, a constant set per stream, an
+//                      inner stream of record 0 built from the carrier itself, AES-CTR code-block entries
+//   chacha, 2026-12-09: "masked slots" table behind the relocation directory (a full mask per slot), the
+//                      stream parameters in inline data records behind backward calls, AES-CTR code-block
+//                      entries with a 4-byte decrypted prefix
+// Legacy and the older ChaCha carriers give up their keys: the stub's stack frames (legacy XOR keys,
+// 2026-12 stream parameters), the carrier's own bytes and the bbt module (code-block keys) are read from
+// the file and validated; the built-in key sets in chacha.cpp and the built-in entry keys in masked.cpp
+// are fallbacks and are reported as such.
 
 #include "bbt.h"
 #include "chacha.h"
+#include "fullslot.h"
 #include "legacy.h"
 #include "masked.h"
 #include "pe.h"
@@ -110,7 +115,7 @@ namespace ncg {
             if (argc < 2 || argc > 3) {
                 std::cout << "Usage: ncguard-unpacker <packed.exe> [outdir]\n"
                              "Default outdir: directory containing the unpacker executable.\n"
-                             "The generation (legacy XOR/LZSS, ChaCha20/raw-DEFLATE g38 or 2026-12) is detected automatically.\n";
+                             "The generation (legacy XOR/LZSS, ChaCha20/raw-DEFLATE g38, 2026-12 or 2026-12-09) is detected automatically.\n";
                 return 2;
             }
 
@@ -125,9 +130,11 @@ namespace ncg {
 
             // Slot table. The plain and per-slot-key layouts are located by scanning for rows; the masked-labels
             // envelope of the 2026-12 generation leaves no periodic row bytes to find, so it is read from its
-            // locator gadget and key block instead.
+            // locator gadget and key block; the masked-slots table of 2026-12-09 sits behind the relocation
+            // directory and is read from the TLS runtime state and the loader's inline records.
             std::vector<Row> rows;
             masked::Envelope envelope;
+            std::optional<fullslot::Carrier> fslot;
             bool masked_table = false;
 
             try {
@@ -137,7 +144,13 @@ namespace ncg {
                     rows = masked::find_records_table(data, envelope);
                     masked_table = true;
                 } catch (const FormatError& envelope_error) {
-                    throw FormatError(std::string(scan_error.what()) + "; no masked-labels envelope either (" + envelope_error.what() + ")");
+                    try {
+                        fslot = fullslot::find_records_table(data);
+                        rows = fslot->rows;
+                    } catch (const FormatError& fullslot_error) {
+                        throw FormatError(std::string(scan_error.what()) + "; no masked-labels envelope either (" +
+                                          envelope_error.what() + "); no masked-slots table either (" + fullslot_error.what() + ")");
+                    }
                 }
             }
 
@@ -146,23 +159,31 @@ namespace ncg {
             if (masked_table)
                 std::cout << " (masked labels: envelope at " << hex(envelope.blob) << ", key block at " << hex(envelope.block) << ")";
 
+            if (fslot)
+                std::cout << " (masked slots: anchor " << hex(fslot->anchor) << ", runtime state " << hex(fslot->state)
+                          << ", descriptor array " << hex(fslot->array_rva) << ", slot masks " << hex(fslot->masks_rva) << ")";
+
             std::cout << '\n';
 
             for (std::size_t i = 0; i < rows.size(); ++i)
                 std::cout << "  [" << i << "] tag " << unsigned(rows[i].tag) << " ptr " << hex(rows[i].ptr) << " len "
                           << hex(rows[i].len) << " hash " << hex(rows[i].hash) << " name " << std::quoted(rows[i].name) << '\n';
 
-            // Record 0's inner stream of the masked generation is built from the carrier's own first section.
+            // Record 0's inner stream of the masked generations is built from the carrier's own bytes.
             const bool has_inner = masked_table && (envelope.key_offset || envelope.nonce_offset);
             const chacha::Stream* inner = has_inner ? &envelope.inner : nullptr;
 
-            // Stream parameters: recovered from the stub of a 2026-12 carrier and checked against its own
-            // slots; otherwise a built-in key set.
+            // Stream parameters: read from the carrier (masked slots: the inline records, already validated),
+            // recovered from the stub of a 2026-12 carrier, or a built-in key set.
             chacha::Streams streams;
             std::optional<chacha::Selection> sel;
             bool recovered = false;
 
-            if (masked_table) {
+            if (fslot) {
+                streams = fslot->streams;
+                inner = fslot->has_inner ? &fslot->inner : nullptr;
+                recovered = true;
+            } else if (masked_table) {
                 try {
                     recovered = stub::recover_streams(data, rows, has_inner ? &envelope.inner : nullptr, streams);
                 } catch (const std::exception& e) {
@@ -185,7 +206,15 @@ namespace ncg {
 
             const Codec codec = recovered || sel ? Codec::ChaCha : Codec::Legacy;
 
-            if (masked_table) {
+            if (fslot) {
+                if (inner)
+                    std::cout << "primary inner stream from the carrier: material at section " << hex(fslot->key_at) << "/"
+                              << hex(fslot->nonce_at) << ", constants " << hex_bytes(little_endian(inner->constants)) << ", key "
+                              << hex_bytes(little_endian(inner->key)) << ", nonce " << hex_bytes(little_endian(inner->nonce))
+                              << ", counter " << inner->counter0 << '\n';
+                else
+                    std::cout << "the carrier declares no inner stream for the primary\n";
+            } else if (masked_table) {
                 if (inner)
                     std::cout << "primary inner stream from the carrier: material at " << hex(envelope.key_offset) << "/"
                               << hex(envelope.nonce_offset) << ", constants " << hex_bytes(little_endian(inner->constants))
@@ -196,8 +225,12 @@ namespace ncg {
             }
 
             if (recovered) {
-                std::cout << "payload codec: chacha20/raw-deflate; stream parameters recovered from the stub, "
-                             "validated against the containers\n";
+                if (fslot)
+                    std::cout << "payload codec: chacha20/raw-deflate; stream parameters read from the carrier's inline "
+                                 "parameter records, validated against the containers\n";
+                else
+                    std::cout << "payload codec: chacha20/raw-deflate; stream parameters recovered from the stub, "
+                                 "validated against the containers\n";
 
                 for (const char* slot : { "record 0 outer", "other slots" }) {
                     const chacha::Stream& s = slot[0] == 'r' ? streams.primary : streams.secondary;
@@ -219,8 +252,9 @@ namespace ncg {
 
                 if (modern) {
                     std::string why = "records include a modern '" + std::string(chacha::kCodeBlockLabel) +
-                                      "' slot but its stream parameters are not recoverable from the stub and none of the " +
-                                      std::to_string(chacha::key_set_count()) + " built-in ChaCha key-set(s) decodes record 0";
+                                      "' slot but its stream parameters are not recoverable from the stub or the inline "
+                                      "parameter records, and none of the " + std::to_string(chacha::key_set_count()) +
+                                      " built-in ChaCha key-set(s) decodes record 0";
 
                     if (inner)     // a masked-labels carrier: record 0's inner stream came from the file itself
                         why += "; its inner stream, built from the first section at " + hex(envelope.key_offset) + "/" +

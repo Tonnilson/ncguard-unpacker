@@ -92,14 +92,31 @@ namespace ncg::masked {
             return out;
         }
 
+        struct Layout {
+            std::size_t prefix, meta_size, payload_at, pad_size, terminator;
+
+            std::size_t image_len(U32 len) const
+            {
+                return std::size_t(len) - prefix;
+            }
+
+            bool len_ok(U32 len) const
+            {
+                const U64 image = U64(len) - prefix;
+                return len >= prefix && 16 <= image && image <= 24;
+            }
+        };
+
+        constexpr Layout kClassic{ 0, 50, 62, 2, 64 }, kFull{ 4, 48, 60, 4, 68 };
+
         // First byte of a record's entry under a candidate entry key.
-        Byte first_entry_byte(const Bytes& entry_key, const Bytes& stream, const Record& r)
+        Byte first_entry_byte(const Bytes& entry_key, const Bytes& stream, const Record& r, const Layout& lay)
         {
             const Byte* meta = stream.data() + r.offset + 12;
-            const Bytes digest = crypto::blake2s({ meta, 50 }, entry_key);
+            const Bytes digest = crypto::blake2s({ meta, lay.meta_size }, entry_key);
             std::array<Byte, 16> iv, block;
-            std::copy_n(meta + 34, iv.size(), iv.begin());
-            std::copy_n(stream.data() + r.offset + 62, block.size(), block.begin());
+            std::copy_n(meta + lay.meta_size - 16, iv.size(), iv.begin());
+            std::copy_n(stream.data() + r.offset + lay.payload_at, block.size(), block.begin());
             crypto::aes128_ctr_xor(block, std::span<const Byte>(digest).first(16), iv);
             return block[0];
         }
@@ -109,14 +126,14 @@ namespace ncg::masked {
             return (b & 0xf0) == 0x40;
         }
 
-        bool entry_key_fits(const Bytes& key, const Bytes& stream, const std::vector<Record>& records)
+        bool entry_key_fits(const Bytes& key, const Bytes& stream, const std::vector<Record>& records, const Layout& lay)
         {
             const std::size_t quick = std::min<std::size_t>(8, records.size()), full = std::min<std::size_t>(64, records.size());
             const std::size_t quick_limit = quick * 3 / 8, full_limit = full / 4;
             std::size_t plain = 0;
 
             for (std::size_t i = 0; i < full; ++i) {
-                plain += !is_rex(first_entry_byte(key, stream, records[i]));
+                plain += !is_rex(first_entry_byte(key, stream, records[i], lay));
 
                 if (plain > (i < quick ? quick_limit : full_limit))
                     return false;
@@ -125,7 +142,8 @@ namespace ncg::masked {
             return true;
         }
 
-        std::optional<Bytes> recover_entry_key(const pe::Module& bbt, const Bytes& stream, const std::vector<Record>& records)
+        std::optional<Bytes> recover_entry_key(const pe::Module& bbt, const Bytes& stream, const std::vector<Record>& records,
+                                               const Layout& lay)
         {
             std::vector<Bytes> hits;
 
@@ -136,7 +154,7 @@ namespace ncg::masked {
                     for (Byte& b : key)
                         b ^= Byte(mask);
 
-                    if (entry_key_fits(key, stream, records) && std::find(hits.begin(), hits.end(), key) == hits.end())
+                    if (entry_key_fits(key, stream, records, lay) && std::find(hits.begin(), hits.end(), key) == hits.end())
                         hits.push_back(std::move(key));
                 }
             }
@@ -154,8 +172,9 @@ namespace ncg::masked {
         constexpr std::array<std::size_t, 3> kProbed = { 0x2c, 0x3c, 0x54 };
         constexpr std::array<Byte, 13> kLocator = { 0xe8, 0, 0, 0, 0, 0x58, 0x48, 0x05, 8, 0, 0, 0, 0xc3 };
 
-        // Fallback
+        // Fallbacks, one per record layout
         constexpr char kEntryHashKeyHex[] = "c9a147bef577f6e7cb7adfc5795b06a02ab0212eacb63d6b02b919ac62086513";
+        constexpr char kFullEntryHashKeyHex[] = "c186602b6e9959a41b076e2a6e477bb75422cce1d3fed3a46229a9fde8f57e32";
 
         struct Section {
             U32 vsize, rva, raw_size, raw;
@@ -391,41 +410,75 @@ namespace ncg::masked {
 
     chacha::CodeBlock decode_code_block(Bytes stream, const pe::Module* bbt, std::string* note)
     {
-        std::vector<Record> records;
         const View v(stream);
-        std::size_t cursor = 0;
+        const auto parse = [&](bool full) -> std::optional<std::vector<Record>> {
+            const Layout lay = full ? kFull : kClassic;
+            std::vector<Record> records;
+            std::size_t cursor = 0;
 
-        while (cursor + 64 <= stream.size()) {
-            const U32 rva = v.d(cursor), len = v.d(cursor + 4);
-            if (!rva)
-                break;
+            while (cursor + 64 <= stream.size()) {
+                const U32 rva = v.d(cursor), len = v.d(cursor + 4);
+                if (!rva)
+                    break;
 
-            if (len < 16 || len > 24 || v.w(cursor + 62 + len))
-                throw FormatError("code-block: malformed entry at stream offset " + hex(cursor));
+                if (!lay.len_ok(len) || cursor + lay.payload_at + len + lay.pad_size > stream.size() ||
+                    v.get(cursor + lay.payload_at + len, lay.pad_size))
+                    return {};
 
-            records.push_back({ rva, cursor });
-            cursor += 64 + len;
-        }
+                records.push_back({ rva, cursor });
+                cursor += 64 + len;
+            }
 
-        if (records.empty() || stream.size() - cursor != 64 || std::any_of(stream.begin() + std::ptrdiff_t(cursor), stream.end(), [](Byte b) { return b != 0; }))
-            throw FormatError("code-block: expected entries followed by a 64-byte zero terminator");
+            if (records.empty() || stream.size() - cursor != lay.terminator ||
+                std::any_of(stream.begin() + std::ptrdiff_t(cursor), stream.end(), [](Byte b) { return b != 0; }))
+                return {};
 
+            return records;
+        };
+
+        const auto classic = parse(false), full = parse(true);
+        bool use_full;
+
+        if (classic && full) {
+            // Structurally ambiguous: record 0 is decoded both ways; a real entry starts with a REX prefix or a push, garbage under the wrong layout almost never does.
+            const auto plausible = [&](bool full_layout) {
+                const Byte b = first_entry_byte(from_hex(full_layout ? kFullEntryHashKeyHex : kEntryHashKeyHex), stream, { v.d(0), 0 },
+                                                full_layout ? kFull : kClassic);
+                return (b & 0xf0) == 0x40 || (b & 0xf8) == 0x50;
+            };
+
+            const bool c = plausible(false), f = plausible(true);
+            if (c == f)
+                throw FormatError("code-block: ambiguous record layout");
+
+            use_full = f;
+        } else if (classic)
+            use_full = false;
+        else if (full)
+            use_full = true;
+        else
+            throw FormatError("code-block: neither record layout parses");
+
+        const Layout& lay = use_full ? kFull : kClassic;
+        std::vector<Record> records = std::move(use_full ? full : classic).value();
         std::sort(records.begin(), records.end(), [](const Record& a, const Record& b) { return a.rva < b.rva; });
 
         for (std::size_t k = 1; k < records.size(); ++k)
-            if (records[k].rva < U64(records[k - 1].rva) + v.d(records[k - 1].offset + 4))
+            if (records[k].rva < U64(records[k - 1].rva) + lay.image_len(v.d(records[k - 1].offset + 4)))
                 throw FormatError("code-block: overlapping entry at " + hex(records[k].rva));
 
-        Bytes entry_key = from_hex(kEntryHashKeyHex);
-        const std::optional<Bytes> recovered = bbt ? recover_entry_key(*bbt, stream, records) : std::nullopt;
+        Bytes entry_key = from_hex(use_full ? kFullEntryHashKeyHex : kEntryHashKeyHex);
+        const std::optional<Bytes> recovered = bbt ? recover_entry_key(*bbt, stream, records, lay) : std::nullopt;
 
         if (recovered)
             entry_key = *recovered;
 
         if (note)
             *note = recovered ? "code-block entry key recovered from the bbt module"
-                     : bbt ? "[warn] code-block entry key not recoverable from the bbt module; using the built-in one"
-                           : "code-block entry key: built-in (the carrier has no bbt module)";
+                     : !use_full ? (bbt ? "[warn] code-block entry key not recoverable from the bbt module; using the built-in one"
+                                        : "code-block entry key: built-in (the carrier has no bbt module)")
+                                 : "[warn] code-block entry key: built-in constant of the 2026-12-09 record layout "
+                                   "(no recovery from the module yet)";
 
         chacha::CodeBlock cb;
         std::vector<std::size_t> offsets;
@@ -433,20 +486,25 @@ namespace ncg::masked {
 
         for (const auto& r : records) {
             const Byte* meta = stream.data() + r.offset + 12;
-            const std::size_t len = v.d(r.offset + 4), at = cb.decoded.size();
+            const std::size_t stored = v.d(r.offset + 4), len = lay.image_len(v.d(r.offset + 4)), at = cb.decoded.size();
 
-            const Bytes digest = crypto::blake2s({ meta, 50 }, entry_key);
+            // The cipher runs over the whole length field (2026-12-09: including the prefix), then the prefix goes.
+            const Bytes digest = crypto::blake2s({ meta, lay.meta_size }, entry_key);
             std::array<Byte, 16> iv;
-            std::copy_n(meta + 34, iv.size(), iv.begin());
+            std::copy_n(meta + lay.meta_size - 16, iv.size(), iv.begin());
 
+            cb.decoded.resize(at + stored);
+            std::copy_n(stream.data() + r.offset + lay.payload_at, stored, cb.decoded.begin() + std::ptrdiff_t(at));
+            crypto::aes128_ctr_xor(std::span<Byte>(cb.decoded).subspan(at, stored), std::span<const Byte>(digest).first(16), iv);
+            std::move(cb.decoded.begin() + std::ptrdiff_t(at + lay.prefix), cb.decoded.begin() + std::ptrdiff_t(at + stored),
+                      cb.decoded.begin() + std::ptrdiff_t(at));
             cb.decoded.resize(at + len);
-            std::copy_n(stream.data() + r.offset + 62, len, cb.decoded.begin() + std::ptrdiff_t(at));
-            crypto::aes128_ctr_xor(std::span<Byte>(cb.decoded).subspan(at, len), std::span<const Byte>(digest).first(16), iv);
             offsets.push_back(at);
         }
 
         for (std::size_t k = 0; k < records.size(); ++k)
-            cb.entries.push_back({ records[k].rva, std::span<const Byte>(cb.decoded).subspan(offsets[k], v.d(records[k].offset + 4)) });
+            cb.entries.push_back({ records[k].rva,
+                                   std::span<const Byte>(cb.decoded).subspan(offsets[k], lay.image_len(v.d(records[k].offset + 4))) });
 
         cb.stream = std::move(stream);
         return cb;
