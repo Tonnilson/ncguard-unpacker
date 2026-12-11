@@ -109,6 +109,8 @@ Then build `ncguard-unpacker.sln` (Release | x64).
 - AION2.exe GLOBAL [2.0.15.0.2026120901], build 2026.12.09 (2026-12-09: masked slots, inline stream
   parameter records, derived inner stream, prefixed AES-CTR entries; 5,975 entries restored; every
   stream read from the file itself)
+- AION2.exe, build 2026.12.10 (2026-12-11 micro update: same masked-slots generation, labels now
+  NUL-terminated before the 0x90 padding)
 
 ## Disclaimer
 

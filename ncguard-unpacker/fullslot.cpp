@@ -430,12 +430,18 @@ namespace ncg::fullslot {
                 for (std::size_t j = 0; j < kRecordSize; ++j)
                     plain[j] ^= smask[j];
 
-                std::size_t len = 0;
-                while (kLabelOff + len < kRecordSize && plain[kLabelOff + len] != 0x90)
-                    ++len;
+                // Since 2026-12-11 the label is NUL-terminated before the 0x90 padding (one optional NUL).
+                std::size_t len = kRecordSize - kLabelOff;
+                while (len > 0 && plain[kLabelOff + len - 1] == 0x90)
+                    --len;
+                const bool nul_terminated = len > 0 && plain[kLabelOff + len - 1] == 0;
+                if (nul_terminated)
+                    --len;
 
-                for (std::size_t j = kLabelOff + len; j < kRecordSize && ok; ++j)
+                for (std::size_t j = kLabelOff + len + (nul_terminated ? 1u : 0u); j < kRecordSize && ok; ++j)
                     ok = plain[j] == 0x90;
+                for (std::size_t j = 0; j < len && ok; ++j)
+                    ok = plain[kLabelOff + j] != 0x90;
 
                 const std::string label(plain.begin() + std::ptrdiff_t(kLabelOff),
                                         plain.begin() + std::ptrdiff_t(kLabelOff + len));
