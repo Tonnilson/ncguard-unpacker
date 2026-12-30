@@ -138,6 +138,7 @@
     <ClCompile Include="masked.cpp" />
     <ClCompile Include="stub.cpp" />
     <ClCompile Include="fullslot.cpp" />
+    <ClCompile Include="ncgpe.cpp" />
     <ClCompile Include="bbt.cpp" />
     <ClCompile Include="pe.cpp" />
   </ItemGroup>
@@ -150,6 +151,7 @@
     <ClInclude Include="masked.h" />
     <ClInclude Include="stub.h" />
     <ClInclude Include="fullslot.h" />
+    <ClInclude Include="ncgpe.h" />
     <ClInclude Include="bbt.h" />
     <ClInclude Include="pe.h" />
   </ItemGroup>

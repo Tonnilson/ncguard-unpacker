@@ -42,6 +42,9 @@
     <ClCompile Include="fullslot.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="ncgpe.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="pe.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -69,6 +72,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="fullslot.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ncgpe.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="pe.h">
