@@ -4,8 +4,12 @@
 #define NOMINMAX
 #include <unicorn/unicorn.h>
 
+#include <immintrin.h>
+#include <intrin.h>
+
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <optional>
 #include <set>
 #include <utility>
@@ -121,13 +125,6 @@ namespace ncg::ncgpe {
             return chacha::make_stream(std::span<const Byte>(data).subspan(base, 16),
                                        std::span<const Byte>(data).subspan(base + 40, 32),
                                        std::span<const Byte>(data).subspan(base + 70, 12), 1);
-        }
-
-        Bytes keystream_head(const chacha::Stream& s, std::size_t n)
-        {
-            Bytes zeros(n, 0);
-            chacha::strip(zeros, 0, 0, chacha::Streams{ s, s }, nullptr);
-            return zeros;
         }
 
         Bytes decrypt_mirror(std::span<const Byte> mirror, const chacha::Stream& s)
@@ -534,17 +531,33 @@ namespace ncg::ncgpe {
                     need_raw(sk.secs, data, sk.state_rva + 8 + i * kMirrorSize, kMirrorSize, "runtime state"), kMirrorSize));
 
             const std::size_t lo = sk.sec_lo + 0x400;
-            const std::size_t hi = std::min<std::size_t>(sk.sec_lo + first_offset, data.size());
+            std::size_t hi = std::min<std::size_t>(sk.sec_lo + first_offset, data.size());
+            // the scan never steps past the last offset whose stream record still fits the file
+            hi = std::min(hi, data.size() < kStreamRecordSize ? lo : data.size() - kStreamRecordSize + 1);
+
+            std::vector<std::vector<std::size_t>> passed;
+            if (hi > lo)
+                passed.resize(std::min<std::size_t>(hi - lo, std::max(1u, std::thread::hardware_concurrency()) * 4));
+
+            parallel_for(passed.size(), [&](std::size_t c) {
+                const std::size_t chunk_lo = lo + (hi - lo) * c / passed.size();
+                const std::size_t chunk_hi = lo + (hi - lo) * (c + 1) / passed.size();
+                std::array<Byte, 64> ks;
+
+                for (std::size_t off = chunk_lo; off < chunk_hi; ++off) {
+                    const chacha::Stream s = record_stream(data, off);
+                    chacha::keystream_block(s, s.counter0, ks);
+                    if (std::equal(ks.begin(), ks.begin() + 16, mirrors[0].begin()))
+                        passed[c].push_back(off);
+                }
+            });
+
+            std::vector<std::size_t> head_hits;
+            for (const auto& chunk : passed)
+                head_hits.insert(head_hits.end(), chunk.begin(), chunk.end());
+
             std::vector<std::size_t> survivors;
-
-            for (std::size_t off = lo; off < hi; ++off) {
-                if (off + kStreamRecordSize > data.size())
-                    break;
-
-                if (keystream_head(record_stream(data, off), 16) !=
-                    Bytes(mirrors[0].first(16).begin(), mirrors[0].first(16).end()))
-                    continue;
-
+            for (const std::size_t off : head_hits) {
                 if (off + 0x64 * kMirrorCount + kStreamRecordSize > data.size())
                     continue;
 
@@ -1033,11 +1046,8 @@ namespace ncg::ncgpe {
         return "unknown";
     }
 
-    Bytes sha256(std::span<const Byte> data)
-    {
-        static constexpr std::array<U32, 8> kIV = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                                                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
-        static constexpr std::array<U32, 64> kK = {
+    namespace {
+        constexpr std::array<U32, 64> kShaK = {
             0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
             0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
             0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
@@ -1048,22 +1058,23 @@ namespace ncg::ncgpe {
             0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
         };
 
-        const auto rotr = [](U32 v, unsigned n) { return v >> n | v << (32 - n); };
-        std::array<U32, 8> h = kIV;
-        const U64 bits = U64(data.size()) * 8;
-        const std::size_t padded = (data.size() + 1 + 8 + 63) / 64 * 64;
-        Bytes buf(padded, 0);
-        std::copy(data.begin(), data.end(), buf.begin());
-        buf[data.size()] = 0x80;
+        bool sha_ni()
+        {
+            static const bool ok = [] {
+                int regs[4];
+                __cpuidex(regs, 7, 0);
+                return (regs[1] >> 29 & 1) != 0;
+            }();
+            return ok;
+        }
 
-        for (std::size_t i = 0; i < 8; ++i)
-            buf[padded - 1 - i] = Byte(bits >> (8 * i));
+        void sha256_compress_scalar(std::array<U32, 8>& h, const Byte* blk)
+        {
+            const auto rotr = [](U32 v, unsigned n) { return v >> n | v << (32 - n); };
 
-        std::array<U32, 64> w{};
-        for (std::size_t blk = 0; blk < padded; blk += 64) {
+            std::array<U32, 64> w{};
             for (std::size_t t = 0; t < 16; ++t)
-                w[t] = U32(buf[blk + 4 * t]) << 24 | U32(buf[blk + 4 * t + 1]) << 16 | U32(buf[blk + 4 * t + 2]) << 8 |
-                       U32(buf[blk + 4 * t + 3]);
+                w[t] = U32(blk[4 * t]) << 24 | U32(blk[4 * t + 1]) << 16 | U32(blk[4 * t + 2]) << 8 | U32(blk[4 * t + 3]);
 
             for (std::size_t t = 16; t < 64; ++t) {
                 const U32 s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >> 3);
@@ -1075,7 +1086,7 @@ namespace ncg::ncgpe {
             for (std::size_t t = 0; t < 64; ++t) {
                 const U32 s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
                 const U32 ch = (e & f) ^ (~e & g);
-                const U32 t1 = hh + s1 + ch + kK[t] + w[t];
+                const U32 t1 = hh + s1 + ch + kShaK[t] + w[t];
                 const U32 s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
                 const U32 maj = (a & b) ^ (a & c) ^ (b & c);
                 const U32 t2 = s0 + maj;
@@ -1100,15 +1111,147 @@ namespace ncg::ncgpe {
             h[7] += hh;
         }
 
+        // The round constants come from kShaK, shared with the scalar path.
+        void sha256_compress_ni(std::array<U32, 8>& state, const Byte* blk)
+        {
+            static const std::array<__m128i, 16> kRoundK = [] {
+                std::array<__m128i, 16> out{};
+                for (std::size_t g = 0; g < 16; ++g)
+                    out[g] = _mm_set_epi32(U32(kShaK[4 * g + 3]), U32(kShaK[4 * g + 2]), U32(kShaK[4 * g + 1]), U32(kShaK[4 * g]));
+                return out;
+            }();
+
+            const __m128i mask = _mm_set_epi64x(0x0c0d0e0f08090a0bULL, 0x0405060700010203ULL);
+
+            __m128i tmp = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state.data()));
+            __m128i s1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state.data() + 4));
+
+            tmp = _mm_shuffle_epi32(tmp, 0xB1);
+            s1 = _mm_shuffle_epi32(s1, 0x1B);
+            __m128i s0 = _mm_alignr_epi8(tmp, s1, 8);
+            s1 = _mm_blend_epi16(s1, tmp, 0xF0);
+
+            const __m128i abef = s0, cdgh = s1;
+
+            __m128i m[4];
+            for (std::size_t q = 0; q < 4; ++q)
+                m[q] = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 16 * q)), mask);
+
+            __m128i msg = _mm_add_epi32(m[0], kRoundK[0]);
+            s1 = _mm_sha256rnds2_epu32(s1, s0, msg);
+            msg = _mm_shuffle_epi32(msg, 0x0E);
+            s0 = _mm_sha256rnds2_epu32(s0, s1, msg);
+
+            msg = _mm_add_epi32(m[1], kRoundK[1]);
+            s1 = _mm_sha256rnds2_epu32(s1, s0, msg);
+            msg = _mm_shuffle_epi32(msg, 0x0E);
+            s0 = _mm_sha256rnds2_epu32(s0, s1, msg);
+            m[0] = _mm_sha256msg1_epu32(m[0], m[1]);
+
+            msg = _mm_add_epi32(m[2], kRoundK[2]);
+            s1 = _mm_sha256rnds2_epu32(s1, s0, msg);
+            msg = _mm_shuffle_epi32(msg, 0x0E);
+            s0 = _mm_sha256rnds2_epu32(s0, s1, msg);
+            m[1] = _mm_sha256msg1_epu32(m[1], m[2]);
+
+            msg = _mm_add_epi32(m[3], kRoundK[3]);
+            s1 = _mm_sha256rnds2_epu32(s1, s0, msg);
+            m[0] = _mm_sha256msg2_epu32(_mm_add_epi32(m[0], _mm_alignr_epi8(m[3], m[2], 4)), m[3]);
+            msg = _mm_shuffle_epi32(msg, 0x0E);
+            s0 = _mm_sha256rnds2_epu32(s0, s1, msg);
+            m[2] = _mm_sha256msg1_epu32(m[2], m[3]);
+
+            for (std::size_t g = 4; g < 15; ++g) {
+                const std::size_t x = g & 3, y = (g + 1) & 3, z = (g + 3) & 3;
+
+                msg = _mm_add_epi32(m[x], kRoundK[g]);
+                s1 = _mm_sha256rnds2_epu32(s1, s0, msg);
+                m[y] = _mm_sha256msg2_epu32(_mm_add_epi32(m[y], _mm_alignr_epi8(m[x], m[z], 4)), m[x]);
+                msg = _mm_shuffle_epi32(msg, 0x0E);
+                s0 = _mm_sha256rnds2_epu32(s0, s1, msg);
+                m[z] = _mm_sha256msg1_epu32(m[z], m[x]);
+            }
+
+            msg = _mm_add_epi32(m[3], kRoundK[15]);
+            s1 = _mm_sha256rnds2_epu32(s1, s0, msg);
+            msg = _mm_shuffle_epi32(msg, 0x0E);
+            s0 = _mm_sha256rnds2_epu32(s0, s1, msg);
+
+            s0 = _mm_add_epi32(s0, abef);
+            s1 = _mm_add_epi32(s1, cdgh);
+
+            tmp = _mm_shuffle_epi32(s0, 0x1B);
+            s1 = _mm_shuffle_epi32(s1, 0xB1);
+            s0 = _mm_blend_epi16(tmp, s1, 0xF0);
+            s1 = _mm_alignr_epi8(s1, tmp, 8);
+
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data()), s0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data() + 4), s1);
+        }
+    }
+
+    void Sha256::update(std::span<const Byte> data)
+    {
+        total_ += data.size();
+
+        if (buffered_) {
+            const std::size_t take = std::min<std::size_t>(data.size(), tail_.size() - buffered_);
+            std::copy_n(data.begin(), take, tail_.begin() + buffered_);
+            buffered_ += take;
+            data = data.subspan(take);
+
+            if (buffered_ < tail_.size())
+                return;
+
+            compress(tail_.data());
+            buffered_ = 0;
+        }
+
+        const std::size_t blocks = data.size() / tail_.size();
+        for (std::size_t b = 0; b < blocks; ++b)
+            compress(data.data() + b * tail_.size());
+
+        data = data.subspan(blocks * tail_.size());
+        std::copy_n(data.begin(), data.size(), tail_.begin());
+        buffered_ = data.size();
+    }
+
+    Bytes Sha256::finish()
+    {
+        const U64 bits = total_ * 8;
+        Byte pad[72] = {};
+        pad[0] = 0x80;
+        const std::size_t zeros = buffered_ < 56 ? 56 - buffered_ : 120 - buffered_;
+
+        for (std::size_t i = 0; i < 8; ++i)
+            pad[zeros + i] = Byte(bits >> (8 * (7 - i)));
+
+        update(std::span<const Byte>(pad, zeros + 8));
+
         Bytes out(32);
         for (std::size_t i = 0; i < 8; ++i) {
-            out[4 * i] = Byte(h[i] >> 24);
-            out[4 * i + 1] = Byte(h[i] >> 16);
-            out[4 * i + 2] = Byte(h[i] >> 8);
-            out[4 * i + 3] = Byte(h[i]);
+            out[4 * i] = Byte(state_[i] >> 24);
+            out[4 * i + 1] = Byte(state_[i] >> 16);
+            out[4 * i + 2] = Byte(state_[i] >> 8);
+            out[4 * i + 3] = Byte(state_[i]);
         }
 
         return out;
+    }
+
+    void Sha256::compress(const Byte* block)
+    {
+        if (sha_ni())
+            sha256_compress_ni(state_, block);
+        else
+            sha256_compress_scalar(state_, block);
+    }
+
+    Bytes sha256(std::span<const Byte> data)
+    {
+        Sha256 hash;
+        hash.update(data);
+        return hash.finish();
     }
 
     namespace {
@@ -1138,17 +1281,29 @@ namespace ncg::ncgpe {
 
         void xor_splitmix(std::span<Byte> body, U32 seed)
         {
-            U64 state = seed;
-            for (std::size_t i = 0; i < body.size(); i += 8) {
-                state += 0x9E3779B97F4A7C15;
+            const auto mix = [](U64 state) {
                 U64 z = state;
                 z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9;
                 z = (z ^ z >> 27) * 0x94d049bb133111eb;
-                z ^= z >> 31;
+                return z ^ z >> 31;
+            };
 
-                const std::size_t n = std::min<std::size_t>(8, body.size() - i);
-                for (std::size_t b = 0; b < n; ++b)
-                    body[i + b] ^= Byte(z >> (8 * b));
+            U64 state = seed;
+            std::size_t i = 0;
+
+            for (; i + 8 <= body.size(); i += 8) {
+                state += 0x9E3779B97F4A7C15;
+                U64 w;
+                std::memcpy(&w, body.data() + i, 8);
+                w ^= mix(state);
+                std::memcpy(body.data() + i, &w, 8);
+            }
+
+            if (i < body.size()) {
+                state += 0x9E3779B97F4A7C15;
+                const U64 z = mix(state);
+                for (std::size_t b = 0; i < body.size(); ++i, ++b)
+                    body[i] ^= Byte(z >> (8 * b));
             }
         }
 
@@ -1203,21 +1358,35 @@ namespace ncg::ncgpe {
     std::vector<Bytes> decode_packed_image(std::span<const Byte> raw, const std::vector<ImageRecord>& records)
     {
         const std::span<const Byte> data = image_data(raw);
-        std::vector<Bytes> bodies;
-        bodies.reserve(records.size());
+        std::vector<Bytes> bodies(records.size());
+        std::vector<std::string> errors(records.size());
+        std::vector<char> overran(records.size(), 0);
 
-        for (const ImageRecord& r : records) {
-            if (r.offset + 12 + U64(r.csize) > data.size())
-                throw FormatError("ncgpe: packed image: record at +" + hex(r.offset) + " overruns the section data");
+        parallel_for(records.size(), [&](std::size_t i) {
+            const ImageRecord& r = records[i];
+
+            if (r.offset + 12 + U64(r.csize) > data.size()) {
+                overran[i] = 1;
+                return;
+            }
 
             Bytes body(data.begin() + std::ptrdiff_t(r.offset + 12), data.begin() + std::ptrdiff_t(r.offset + 12 + r.csize));
             xor_splitmix(body, r.seed);
 
             try {
-                bodies.push_back(chacha::inflate(body, r.usize));
+                bodies[i] = chacha::inflate(body, r.usize);
             } catch (const FormatError& e) {
-                throw FormatError("ncgpe: packed image: record at +" + hex(r.offset) + ": " + e.what());
+                errors[i] = e.what();
             }
+        });
+
+        // The first bad record in record order fails, as in the sequential decode.
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            if (overran[i])
+                throw FormatError("ncgpe: packed image: record at +" + hex(records[i].offset) + " overruns the section data");
+
+            if (!errors[i].empty())
+                throw FormatError("ncgpe: packed image: record at +" + hex(records[i].offset) + ": " + errors[i]);
         }
 
         if (bodies.size() < 2)

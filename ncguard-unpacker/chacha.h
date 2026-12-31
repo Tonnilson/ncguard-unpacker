@@ -57,8 +57,14 @@ namespace ncg::chacha {
     // record 0, present for layered primaries.
     void strip(std::span<Byte> data, std::size_t idx, U64 pos, const Streams& streams, const Stream* inner);
 
+    // One raw 64-byte keystream block of `s` at `counter`.
+    void keystream_block(const Stream& s, U32 counter, std::array<Byte, 64>& out);
+
     // The last four bytes of a container decode to FF FF FF FF under this stream (and `inner`, if given).
     bool trailer_decodes(std::span<const Byte> payload, const Stream& outer, const Stream* inner);
+
+    // The four keystream bytes at stream offset `pos`, little-endian (`pos % 64` at most 60).
+    U32 keystream_word(const Stream& s, U64 pos);
 
     // `payload` is a container under these streams: trailer, sane first record header, first record inflates.
     bool fits(std::span<const Byte> payload, const Streams& streams, const Stream* inner);

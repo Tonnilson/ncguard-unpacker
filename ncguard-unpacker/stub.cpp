@@ -5,6 +5,7 @@
 #include <unicorn/unicorn.h>
 
 #include <algorithm>
+#include <malloc.h>
 #include <map>
 #include <vector>
 
@@ -85,18 +86,38 @@ namespace ncg::stub {
             }
         };
 
+        struct Site {
+            U32 rva, reg;
+            U64 value;
+        };
+
+        std::vector<Site> movabs_sites(const Bytes& data, const std::vector<Section>& sections)
+        {
+            std::vector<Site> out;
+
+            for (const Section& s : sections) {
+                if (!(s.chars & 0x20000000) || !raw_data(s, data))
+                    continue;
+
+                const Byte* code = data.data() + s.raw;
+
+                for (std::size_t i = 0; i + 10 <= s.raw_size; ++i)
+                    if ((code[i] == 0x48 || code[i] == 0x49) && (code[i + 1] & 0xf8) == 0xb8)
+                        out.push_back({ s.rva + U32(i), U32((code[i + 1] & 7) | (code[i] == 0x49 ? 8 : 0)),
+                                        load_le(code + i + 2, 8) });
+            }
+
+            return out;
+        }
+
+        // The sites are independent; the per-range buffers are concatenated in site order.
         std::vector<Write> frame_loads(const Bytes& data, U64 base, const std::vector<Section>& sections)
         {
-            std::vector<Write> out;
-            UcGuard guard;
+            const auto sites = movabs_sites(data, sections);
 
-            if (uc_open(UC_ARCH_X86, UC_MODE_64, &guard.uc) != UC_ERR_OK)
-                throw FormatError("stub: cannot open the emulator");
+            if (sites.empty())
+                return {};
 
-            uc_engine* uc = guard.uc;
-
-            // The image as the loader maps it (headers, sections at their RVAs, zero-filled gaps), read-only so
-            // that no junk sequence changes the code later sites run, and a stack for its frames: the junk between a load and its store pushes flags and reads the image.
             U64 image_size = align_up(std::min<U64>(data.size(), 0x1000), 0x1000);
             for (const Section& s : sections)
                 if (s.raw_size)
@@ -110,40 +131,56 @@ namespace ncg::stub {
 
             const U64 rsp = stack + (kRsp - kStack), stack_end = stack + kStackSize;
 
-            if (uc_mem_map(uc, base, image_size, UC_PROT_READ | UC_PROT_EXEC) != UC_ERR_OK ||
-                uc_mem_map(uc, stack, kStackSize, UC_PROT_ALL) != UC_ERR_OK)
+            // The image as the loader maps it, shared read-only by every engine; the stacks are private.
+            Byte* image = static_cast<Byte*>(_aligned_malloc(std::size_t(image_size), 0x1000));
+            const struct ImageGuard {
+                Byte* p;
+                ~ImageGuard() { _aligned_free(p); }
+            } image_guard{ image };
+
+            if (!image)
                 throw FormatError("stub: cannot map the stub");
 
-            if (uc_mem_write(uc, base, data.data(), std::min<U64>(data.size(), 0x1000)) != UC_ERR_OK)
-                throw FormatError("stub: cannot copy the stub");
+            std::fill_n(image, std::size_t(image_size), Byte{ 0 });
+            std::copy_n(data.data(), std::min<std::size_t>(data.size(), 0x1000), image);
 
             for (const Section& s : sections)
-                if (raw_data(s, data) && uc_mem_write(uc, base + s.rva, data.data() + s.raw, s.raw_size) != UC_ERR_OK)
-                    throw FormatError("stub: cannot copy the stub");
-
-            Watch watch{ 0, rsp, stack_end, {}, 0 };
-            uc_hook hook;
-
-            if (uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(on_write), &watch, 1, 0) != UC_ERR_OK)
-                throw FormatError("stub: cannot watch memory");
+                if (raw_data(s, data))
+                    std::copy_n(data.data() + s.raw, s.raw_size, image + s.rva);
 
             constexpr U64 flags = 2;
             const int regs[] = { UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX, UC_X86_REG_RSP, UC_X86_REG_RBP,
                                 UC_X86_REG_RSI, UC_X86_REG_RDI, UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
                                 UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15 };
 
-            for (const Section& s : sections) {
-                if (!(s.chars & 0x20000000) || !raw_data(s, data))
-                    continue;
+            const unsigned workers = std::max(1u, std::thread::hardware_concurrency());
+            const std::size_t per = (sites.size() + workers - 1) / workers, ranges = (sites.size() + per - 1) / per;
 
-                const Byte* code = data.data() + s.raw;
+            std::vector<std::vector<Write>> parts(ranges);
 
-                for (std::size_t i = 0; i + 10 <= s.raw_size; ++i) {
-                    if ((code[i] != 0x48 && code[i] != 0x49) || (code[i + 1] & 0xf8) != 0xb8)
-                        continue;
+            parallel_for(ranges, [&](std::size_t t) {
+                UcGuard guard;
 
-                    const U64 value = load_le(code + i + 2, 8);
-                    watch = Watch{ value, rsp, stack_end, {}, 0 };
+                if (uc_open(UC_ARCH_X86, UC_MODE_64, &guard.uc) != UC_ERR_OK)
+                    throw FormatError("stub: cannot open the emulator");
+
+                uc_engine* uc = guard.uc;
+
+                if (uc_mem_map_ptr(uc, base, image_size, UC_PROT_READ | UC_PROT_EXEC, image) != UC_ERR_OK ||
+                    uc_mem_map(uc, stack, kStackSize, UC_PROT_ALL) != UC_ERR_OK)
+                    throw FormatError("stub: cannot map the stub");
+
+                Watch watch{ 0, rsp, stack_end, {}, 0 };
+                uc_hook hook;
+
+                if (uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(on_write), &watch, 1, 0) != UC_ERR_OK)
+                    throw FormatError("stub: cannot watch memory");
+
+                const std::size_t lo = t * per, hi = std::min(sites.size(), lo + per);
+
+                for (std::size_t k = lo; k < hi; ++k) {
+                    const Site& site = sites[k];
+                    watch = Watch{ site.value, rsp, stack_end, {}, 0 };
 
                     for (std::size_t r = 0; r < std::size(regs); ++r) {
                         const U64 poison = 0x1111000000000000ull + r;
@@ -151,17 +188,21 @@ namespace ncg::stub {
                     }
 
                     uc_reg_write(uc, UC_X86_REG_RSP, &rsp);
-                    uc_reg_write(uc, regs[(code[i + 1] & 7) | (code[i] == 0x49 ? 8 : 0)], &value);
+                    uc_reg_write(uc, regs[site.reg], &site.value);
                     uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags);
-                    uc_emu_start(uc, base + s.rva + i, 0, 0, kInsnBudget);
+                    uc_emu_start(uc, base + site.rva, 0, 0, kInsnBudget);
 
                     for (std::size_t d = 0; d < watch.count; ++d) {
-                        Write w{ s.rva + U32(i), watch.disps[d], 8, {} };
-                        store_le(w.data.data(), value, 8);
-                        out.push_back(w);
+                        Write w{ site.rva, watch.disps[d], 8, {} };
+                        store_le(w.data.data(), site.value, 8);
+                        parts[t].push_back(w);
                     }
                 }
-            }
+            });
+
+            std::vector<Write> out;
+            for (const auto& part : parts)
+                out.insert(out.end(), part.begin(), part.end());
 
             return out;
         }
@@ -261,55 +302,110 @@ namespace ncg::stub {
             return out;
         }
 
-        // Every (constants, key, nonce, counter) window of every frame under which `payload` is a container.
-        std::vector<chacha::Stream> validated(const std::vector<Frame>& frames, std::size_t align, std::span<const Byte> payload, const chacha::Stream* inner)
+        U32 tail_word(std::span<const Byte> payload)
         {
-            std::vector<chacha::Stream> hits;
+            return load_u32(payload.data() + payload.size() - 4);
+        }
 
-            for (const Frame& f : frames) {
-                auto window = [&](U32 at, std::size_t length, Byte* out) {
-                    for (std::size_t i = 0; i < length; ++i) {
-                        const auto it = f.bytes.find(at + U32(i));
+        template <std::size_t N>
+        std::vector<std::array<Byte, N>> aligned_windows(const Frame& f, std::size_t align)
+        {
+            std::vector<std::array<Byte, N>> out;
 
-                        if (it == f.bytes.end())
-                            return false;
+            for (const auto& [at, byte] : f.bytes) {
+                if (at % align)
+                    continue;
 
-                        out[i] = it->second;
-                    }
+                std::array<Byte, N> bytes;
+                std::size_t n = 0;
 
-                    return true;
-                };
+                while (n < N) {
+                    const auto it = f.bytes.find(at + U32(n));
 
-                std::array<Byte, 32> key;
-                std::array<Byte, 12> nonce;
-                std::array<Byte, 16> constants;
+                    if (it == f.bytes.end())
+                        break;
 
-                for (auto ki = f.bytes.begin(); ki != f.bytes.end(); ++ki) {
-                    if (ki->first % align || !window(ki->first, key.size(), key.data()))
-                        continue;
-
-                    for (auto ni = f.bytes.begin(); ni != f.bytes.end(); ++ni) {
-                        if (ni->first % align || !window(ni->first, nonce.size(), nonce.data()))
-                            continue;
-
-                        for (auto ci = f.bytes.begin(); ci != f.bytes.end(); ++ci) {
-                            if (ci->first % align || !window(ci->first, constants.size(), constants.data()))
-                                continue;
-
-                            for (const U32 counter : kCounters) {
-                                const chacha::Stream stream = chacha::make_stream(constants, key, nonce, counter);
-
-                                if (chacha::trailer_decodes(payload, stream, inner) &&
-                                    chacha::fits(payload, chacha::Streams{ stream, stream }, inner) &&
-                                    std::find(hits.begin(), hits.end(), stream) == hits.end())
-                                    hits.push_back(stream);
-                            }
-                        }
-                    }
+                    bytes[n++] = it->second;
                 }
+
+                if (n == N)
+                    out.push_back(bytes);
             }
 
-            return hits;
+            return out;
+        }
+
+        template <class Visit>
+        void frame_windows(const Frame& f, std::size_t align, Visit&& visit)
+        {
+            const auto keys = aligned_windows<32>(f, align);
+            const auto nonces = aligned_windows<12>(f, align);
+            const auto constants = aligned_windows<16>(f, align);
+
+            for (const auto& key : keys)
+                for (const auto& nonce : nonces)
+                    for (const auto& constant : constants)
+                        visit(constant, key, nonce);
+        }
+
+        struct TrailerHit {
+            chacha::Stream stream;
+            U32 target;
+        };
+
+        // Candidates whose outer trailer word at `pos` equals one of `targets`, in enumeration order.
+        std::vector<TrailerHit> trailer_hits(const std::vector<Frame>& frames, std::size_t align, U64 pos,
+                                            std::span<const U32> targets)
+        {
+            std::vector<std::vector<TrailerHit>> parts(frames.size());
+
+            parallel_for(frames.size(), [&](std::size_t t) {
+                frame_windows(frames[t], align, [&](const std::array<Byte, 16>& constants, const std::array<Byte, 32>& key,
+                                                   const std::array<Byte, 12>& nonce) {
+                    for (const U32 counter : kCounters) {
+                        const chacha::Stream stream = chacha::make_stream(constants, key, nonce, counter);
+                        const U32 word = chacha::keystream_word(stream, pos);
+
+                        for (std::size_t c = 0; c < targets.size(); ++c)
+                            if (word == targets[c])
+                                parts[t].push_back({ stream, U32(c) });
+                    }
+                });
+            });
+
+            std::vector<TrailerHit> out;
+            for (const auto& part : parts)
+                out.insert(out.end(), part.begin(), part.end());
+
+            return out;
+        }
+
+        std::vector<chacha::Stream> validated_secondary(const std::vector<Frame>& frames, std::size_t align,
+                                                        std::span<const Byte> payload, U64 pos, U32 target)
+        {
+            std::vector<std::vector<chacha::Stream>> parts(frames.size());
+
+            parallel_for(frames.size(), [&](std::size_t t) {
+                frame_windows(frames[t], align, [&](const std::array<Byte, 16>& constants, const std::array<Byte, 32>& key,
+                                                   const std::array<Byte, 12>& nonce) {
+                    for (const U32 counter : kCounters) {
+                        const chacha::Stream stream = chacha::make_stream(constants, key, nonce, counter);
+
+                        if (chacha::keystream_word(stream, pos) == target &&
+                            chacha::fits(payload, chacha::Streams{ stream, stream }, nullptr))
+                            parts[t].push_back(stream);
+                    }
+                });
+            });
+
+            std::vector<chacha::Stream> out;
+
+            for (const auto& part : parts)
+                for (const auto& stream : part)
+                    if (std::find(out.begin(), out.end(), stream) == out.end())
+                        out.push_back(stream);
+
+            return out;
         }
     }
 
@@ -343,6 +439,12 @@ namespace ncg::stub {
         if (!secondary_payload || !primary_payload)
             return false;
 
+        // A trailer decodes when the candidate's keystream word there equals the stored tail ^ 0xffffffff,
+        // ^ the inner stream's word for the layered primary.
+        const U64 sec_pos = secondary_payload->size() - 4, prim_pos = primary_payload->size() - 4;
+        const U32 sec_target = tail_word(*secondary_payload) ^ 0xffffffffu;
+        const U32 prim_target = tail_word(*primary_payload) ^ 0xffffffffu;
+
         // Record 0 is stripped by the outer stream and then by the carrier's inner one; the inner counter is found here too. The caller's stream is changed only when everything was found.
         chacha::Stream carrier{};
         chacha::Stream* local = nullptr;
@@ -353,16 +455,38 @@ namespace ncg::stub {
         }
 
         for (const std::size_t align : { std::size_t(8), std::size_t(4) }) {
-            const auto secondary = validated(all, align, *secondary_payload, nullptr);
+            const auto secondary = validated_secondary(all, align, *secondary_payload, sec_pos, sec_target);
 
             if (secondary.size() != 1)
                 continue;
 
-            for (const U32 counter : kCounters) {
-                if (local)
-                    local->counter0 = counter;
+            const std::size_t counters = local ? kCounters.size() : 1;
+            std::array<U32, 4> targets{ prim_target, prim_target, prim_target, prim_target };
 
-                const auto primary = validated(all, align, *primary_payload, local);
+            for (std::size_t c = 0; c < counters; ++c) {
+                if (local) {
+                    local->counter0 = kCounters[c];
+                    targets[c] ^= chacha::keystream_word(*local, prim_pos);
+                }
+            }
+
+            const auto hits = trailer_hits(all, align, prim_pos, std::span<const U32>(targets.data(), counters));
+
+            for (std::size_t c = 0; c < counters; ++c) {
+                if (local)
+                    local->counter0 = kCounters[c];
+
+                std::vector<chacha::Stream> primary;
+
+                for (const TrailerHit& h : hits) {
+                    if (h.target != c || std::find(primary.begin(), primary.end(), h.stream) != primary.end())
+                        continue;
+
+                    if (!chacha::fits(*primary_payload, chacha::Streams{ h.stream, h.stream }, local))
+                        continue;
+
+                    primary.push_back(h.stream);
+                }
 
                 if (primary.size() == 1) {
                     if (inner)
@@ -371,9 +495,6 @@ namespace ncg::stub {
                     out = chacha::Streams{ primary[0], secondary[0] };
                     return true;
                 }
-
-                if (!local)
-                    break;
             }
         }
 

@@ -159,19 +159,28 @@ namespace ncg::masked {
         std::optional<Bytes> recover_entry_key(const pe::Module& bbt, const Bytes& stream, const std::vector<Record>& records,
                                                const Layout& lay)
         {
-            std::vector<Bytes> hits;
+            const std::vector<Bytes> raws = key_candidates(byte_stores(bbt));
+            std::vector<std::vector<Bytes>> passed(raws.size());
 
-            for (const Bytes& raw : key_candidates(byte_stores(bbt))) {
+            // Slots in task order, masks in mask order: the same hits list as the sequential scan.
+            ncg::parallel_for(raws.size(), [&](std::size_t i) {
                 for (U32 mask = 0; mask < 256; ++mask) {
-                    Bytes key(raw);
+                    Bytes key(raws[i]);
 
                     for (Byte& b : key)
                         b ^= Byte(mask);
 
-                    if (entry_key_fits(key, stream, records, lay) && std::find(hits.begin(), hits.end(), key) == hits.end())
-                        hits.push_back(std::move(key));
+                    if (entry_key_fits(key, stream, records, lay))
+                        passed[i].push_back(std::move(key));
                 }
-            }
+            });
+
+            std::vector<Bytes> hits;
+
+            for (const auto& slot : passed)
+                for (const auto& key : slot)
+                    if (std::find(hits.begin(), hits.end(), key) == hits.end())
+                        hits.push_back(key);
 
             if (hits.size() == 1)
                 return hits.front();

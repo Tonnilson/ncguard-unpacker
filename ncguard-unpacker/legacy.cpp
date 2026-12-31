@@ -1,5 +1,6 @@
 #include "legacy.h"
 
+#include <cstring>
 #include <iostream>
 #include <optional>
 #include <unordered_map>
@@ -230,8 +231,37 @@ namespace ncg::legacy {
     void strip(std::span<Byte> payload, const Keys& keys, std::size_t idx)
     {
         const Key& key = idx == 0 ? keys.key0 : keys.keyn;
+        constexpr std::size_t kBlock = 4 * kKeySize, kWords = kBlock / 8;
 
-        for (std::size_t i = 0, k = 0; i < payload.size(); ++i) {
+        std::size_t i = 0, k = 0;
+        for (; i < payload.size(); ++i) {
+            if (k == 0 && i && payload.size() - i >= kBlock)
+                break;
+
+            payload[i] ^= key[k];
+            if (++k == key.size())
+                k = 0;
+        }
+
+        if (i == payload.size())
+            return;
+
+        // Blocks start where the key index wrapped to 0, so kBlock (= four key periods) repeats.
+        U64 pattern[kWords];
+        for (std::size_t j = 0; j < kWords; ++j)
+            std::memcpy(&pattern[j], key.data() + (8 * j) % kKeySize, 8);
+
+        for (; payload.size() - i >= kBlock; i += kBlock) {
+            Byte* dst = payload.data() + i;
+            for (std::size_t j = 0; j < kWords; ++j) {
+                U64 x;
+                std::memcpy(&x, dst + 8 * j, 8);
+                x ^= pattern[j];
+                std::memcpy(dst + 8 * j, &x, 8);
+            }
+        }
+
+        for (; i < payload.size(); ++i) {
             payload[i] ^= key[k];
             if (++k == key.size())
                 k = 0;

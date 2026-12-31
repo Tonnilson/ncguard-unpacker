@@ -265,6 +265,16 @@ namespace ncg::chacha {
 
             void refill()
             {
+                // The loop below would add exactly these k bytes; the shifts keep them.
+                if (bitcnt_ <= 56 && pos_ + 8 <= in_.size()) {
+                    const unsigned k = unsigned(64 - bitcnt_) / 8;
+                    U64 v;
+                    std::memcpy(&v, in_.data() + pos_, 8);
+                    bitbuf_ |= (v << (64 - 8 * k) >> (64 - 8 * k)) << bitcnt_;
+                    pos_ += k;
+                    bitcnt_ += 8 * k;
+                }
+
                 while (bitcnt_ <= 56) {
                     bitbuf_ |= U64(pos_ < in_.size() ? in_[pos_] : 0) << bitcnt_;
                     ++pos_;
@@ -432,7 +442,15 @@ namespace ncg::chacha {
                         throw FormatError("inflate: output exceeds declared size");
 
                     if (d >= len) {
-                        std::memcpy(out + n_, out + n_ - d, len);
+                        if (d >= 16 && len <= 16 && out_.size() - n_ >= 16) {
+                            U64 lo, hi;
+                            std::memcpy(&lo, out + n_ - d, 8);
+                            std::memcpy(&hi, out + n_ - d + 8, 8);
+                            std::memcpy(out + n_, &lo, 8);
+                            std::memcpy(out + n_ + 8, &hi, 8);
+                        } else {
+                            std::memcpy(out + n_, out + n_ - d, len);
+                        }
                     } else {
                         for (std::size_t k = 0; k < len; ++k)
                             out[n_ + k] = out[n_ + k - d];
@@ -472,8 +490,6 @@ namespace ncg::chacha {
             return stream;
         }
 
-        // Stream: { u32 rva, u32 len (16..24), u32 field, byte[len], u32 0 }..., then 16 zero bytes.
-        // Leaves `stream` untouched when it throws.
         CodeBlock clear_code_block(Bytes& stream)
         {
             CodeBlock cb;
@@ -559,7 +575,6 @@ namespace ncg::chacha {
         return kKeySets[set].inner_from_file;
     }
 
-    // The built-in code-block table streams, in the order they are tried.
     std::size_t code_block_table_count()
     {
         return kCodeBlockTables.size();
@@ -593,6 +608,11 @@ namespace ncg::chacha {
             xor_layers(data, pos, streams.secondary, nullptr);
     }
 
+    void keystream_block(const Stream& s, U32 counter, std::array<Byte, 64>& out)
+    {
+        block(s, counter, out);
+    }
+
     bool trailer_decodes(std::span<const Byte> payload, const Stream& outer, const Stream* inner)
     {
         if (payload.size() < 4)
@@ -611,6 +631,13 @@ namespace ncg::chacha {
         }
 
         return load_u32(tail.data()) == kContainerTrailer;
+    }
+
+    U32 keystream_word(const Stream& s, U64 pos)
+    {
+        std::array<Byte, 4> zero{};
+        xor_serial(zero, pos, s, nullptr);
+        return load_u32(zero.data());
     }
 
     bool fits(std::span<const Byte> payload, const Streams& streams, const Stream* inner)

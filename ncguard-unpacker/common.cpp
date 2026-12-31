@@ -110,12 +110,17 @@ namespace ncg {
 
     void write_file(const fs::path& p, const Bytes& b)
     {
+        constexpr std::size_t kChunk = 4 << 20;
         std::ofstream f(p, std::ios::binary | std::ios::trunc);
 
         if (!f)
             throw std::runtime_error("cannot create: " + p.string());
 
-        f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        for (std::size_t at = 0; at < b.size(); at += kChunk) {
+            const std::size_t n = std::min(kChunk, b.size() - at);
+            f.write(reinterpret_cast<const char*>(b.data()) + at, static_cast<std::streamsize>(n));
+        }
+
         f.close();
 
         if (!f)

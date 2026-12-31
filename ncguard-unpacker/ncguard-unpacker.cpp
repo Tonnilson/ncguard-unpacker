@@ -187,13 +187,16 @@ namespace ncg {
                                 decoded[i] = decoder.decode(carrier.rows[i], i);
                                 const std::string_view kind = ncgpe::slot_kind(carrier.rows[i].tag, decoded[i]);
 
-                                Bytes blob;
-                                for (const auto& r : decoded[i])
-                                    blob.insert(blob.end(), r.begin(), r.end());
+                                U64 blob_size = 0;
+                                ncgpe::Sha256 sha;
+                                for (const auto& r : decoded[i]) {
+                                    blob_size += r.size();
+                                    sha.update(r);
+                                }
 
                                 std::cout << "  slot " << i << " K[" << carrier.stream_records[i] << "] " << kind << ": "
-                                          << decoded[i].size() << " records, " << blob.size() << " bytes, sha256 "
-                                          << hex_bytes(ncgpe::sha256(blob)) << '\n';
+                                          << decoded[i].size() << " records, " << blob_size << " bytes, sha256 "
+                                          << hex_bytes(sha.finish()) << '\n';
 
                                 const Row& row = carrier.rows[i];
                                 std::optional<std::size_t> image;

@@ -278,11 +278,29 @@ namespace ncg::pe {
 
         U32 pe_checksum(const Bytes& pe, std::size_t checksum_offset)
         {
-            U64 sum = 0;
+            constexpr std::size_t kChunkWords = 1 << 20;
             const std::size_t words = pe.size() / 2;
+            std::vector<U64> partial((words + kChunkWords - 1) / kChunkWords, 0);
 
-            for (std::size_t i = 0; i < words; ++i)
-                sum += U32(pe[2 * i]) | U32(pe[2 * i + 1]) << 8;
+            ncg::parallel_for(partial.size(), [&](std::size_t t) {
+                const std::size_t begin = t * kChunkWords, end = std::min(begin + kChunkWords, words);
+                const Byte* p = pe.data() + 2 * begin;
+                U64 sum = 0;
+                std::size_t i = begin;
+
+                for (; i + 4 <= end; i += 4, p += 8) {
+                    U64 x;
+                    std::memcpy(&x, p, 8);
+                    sum += (x & 0xffff) + ((x >> 16) & 0xffff) + ((x >> 32) & 0xffff) + (x >> 48);
+                }
+
+                for (; i < end; ++i, p += 2)
+                    sum += U32(p[0]) | U32(p[1]) << 8;
+
+                partial[t] = sum;
+            });
+
+            U64 sum = std::accumulate(partial.begin(), partial.end(), U64(0));
 
             if (pe.size() & 1)
                 sum += pe.back();
